@@ -2262,7 +2262,9 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 
 	std::vector<uint64_t> modifiers = {};
 	// TODO(JoshA): Move this code to backend for making flippable image.
-	if ( GetBackend()->UsesModifiers() && flags.bFlippable && g_device.supportsModifiers() && !pDMA )
+	// Check bFlippable first: PipeWire capture buffers are allocated on the PipeWire thread,
+	// which can run before the backend exists (GetBackend() is still null at startup).
+	if ( flags.bFlippable && GetBackend()->UsesModifiers() && g_device.supportsModifiers() && !pDMA )
 	{
 		assert( drmFormat != DRM_FORMAT_INVALID );
 
