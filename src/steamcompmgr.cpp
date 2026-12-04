@@ -2861,7 +2861,15 @@ static void carry_override_underlay( focus_t *pFocus, steamcompmgr_win_t *pPrevi
 // Synthetic focus for the capture stream, connector fields never populated.
 static global_focus_t s_PipewireFocus{};
 
-static void paint_pipewire()
+// AGS private producer: export a newly latched image without waiting another
+// display vblank. This never generates app frame callbacks or changes display Hz.
+static bool ags_capture_on_ready()
+{
+    static const bool enabled = [] { const char *v = getenv("AGS_CAPTURE_ON_READY"); return !v || strcmp(v, "0"); }();
+    return enabled;
+}
+
+static bool paint_pipewire(bool fromReady = false)
 {
 	static struct pipewire_buffer *s_pPipewireBuffer = nullptr;
 
@@ -2878,7 +2886,7 @@ static void paint_pipewire()
 		s_pPipewireBuffer = dequeue_pipewire_buffer();
 
 	if ( !s_pPipewireBuffer || !s_pPipewireBuffer->texture )
-		return;
+		return false;
 
 	struct FrameInfo_t frameInfo = {};
 	frameInfo.applyOutputColorMgmt = true;
@@ -2936,17 +2944,52 @@ static void paint_pipewire()
 	}
 
 	if ( !pFocus->focusWindow )
-		return;
+		return false;
 
 	const bool bAppIdMatches = !ulFocusAppId || pFocus->focusWindow->appID == ulFocusAppId;
 	if ( !bAppIdMatches )
-		return;
+		return false;
 
 	// If the commits are the same as they were last time, don't repaint and don't push a new buffer on the stream.
 	static uint64_t s_ulLastFocusCommitId = 0;
 	static uint64_t s_ulLastOverrideCommitId = 0;
 	static uint64_t s_ulLastUnderlayCommitId = 0;
 	static uint64_t s_ulLastDecorationCommitId = 0;
+
+	static uint64_t s_ulCaptureGeneration = 0;
+	static uint64_t s_ulNextCaptureDeadline = 0;
+	static bool s_bReadyCadence = false;
+	static uint64_t s_ulLastReadyExport = 0;
+	static uint64_t s_ulLastVisualState = 0;
+	const uint64_t generation = pipewire_capture_generation();
+	if (generation != s_ulCaptureGeneration)
+	{
+		s_ulCaptureGeneration = generation;
+		s_ulLastFocusCommitId = s_ulLastOverrideCommitId = 0;
+		s_ulLastUnderlayCommitId = s_ulLastDecorationCommitId = 0;
+		s_ulNextCaptureDeadline = 0;
+		s_bReadyCadence = false;
+		s_ulLastReadyExport = s_ulLastVisualState = 0;
+	}
+	const uint64_t captureNow = get_time_in_nanos();
+	uint64_t capturePeriod = 0;
+	if (ags_capture_on_ready())
+	{
+		int fps = gamescope::ConvertmHzToHz(g_nNestedRefresh ? g_nNestedRefresh : g_nOutputRefresh);
+		if (const char *v = getenv("AGS_CAPTURE_MAX_FPS")) fps = atoi(v);
+		fps = std::clamp(fps, 1, 240);
+		capturePeriod = 1'000'000'000ull / fps;
+		// A vblank fallback must not repeatedly steal the next-ready slot.
+		// One initial export lets a static subscriber display; the first ready
+		// frame then establishes the cadence phase, once per subscription.
+		if (fromReady && !s_bReadyCadence) s_ulNextCaptureDeadline = 0;
+		if (!fromReady && s_bReadyCadence && captureNow < s_ulLastReadyExport + 2 * capturePeriod)
+			return false;
+		// A fixed deadline grid absorbs sub-millisecond vblank jitter. The
+		// deadline advances by one period per export, so no average-rate boost.
+		if (s_ulNextCaptureDeadline && captureNow + 1'000'000ull < s_ulNextCaptureDeadline)
+			return false;
+	}
 
 	uint64_t ulFocusCommitId = window_last_done_commit_id( pFocus->focusWindow );
 	uint64_t ulOverrideCommitId = window_last_done_commit_id( pFocus->overrideWindow );
@@ -2960,16 +3003,29 @@ static void paint_pipewire()
 	for ( steamcompmgr_win_t *decoration : pFocus->decorationWindows )
 		ulDecorationCommitId = ulDecorationCommitId * 31 + window_last_done_commit_id( decoration );
 
+	// Static games still need independently changing overlay/cursor/focus state.
+	uint64_t visualState = pFocus->focusWindow->seq;
+	auto appendVisual = [&](uint64_t value) { visualState = visualState * 31 + value; };
+	appendVisual(pFocus->focusWindow->opacity);
+	if (pFocus->overlayWindow) {
+		appendVisual(pFocus->overlayWindow->seq);
+		appendVisual(window_last_done_commit_id(pFocus->overlayWindow));
+		appendVisual(pFocus->overlayWindow->opacity);
+	}
+	if (pFocus->cursor) {
+		pFocus->cursor->UpdatePosition();
+		pFocus->cursor->undirty();
+		appendVisual(pFocus->cursor->captureImageSerial());
+		appendVisual(pFocus->cursor->x()); appendVisual(pFocus->cursor->y());
+		appendVisual(pFocus->cursor->isHidden());
+	}
+
 	if ( ulFocusCommitId == s_ulLastFocusCommitId &&
 	     ulOverrideCommitId == s_ulLastOverrideCommitId &&
 	     ulUnderlayCommitId == s_ulLastUnderlayCommitId &&
-	     ulDecorationCommitId == s_ulLastDecorationCommitId )
-		return;
+	     ulDecorationCommitId == s_ulLastDecorationCommitId && visualState == s_ulLastVisualState )
+		return false;
 
-	s_ulLastFocusCommitId = ulFocusCommitId;
-	s_ulLastOverrideCommitId = ulOverrideCommitId;
-	s_ulLastUnderlayCommitId = ulUnderlayCommitId;
-	s_ulLastDecorationCommitId = ulDecorationCommitId;
 
 	uint32_t uWidth = s_pPipewireBuffer->texture->width();
 	uint32_t uHeight = s_pPipewireBuffer->texture->height();
@@ -3024,6 +3080,11 @@ static void paint_pipewire()
 				( cv_overlay_unmultiplied_alpha ? PaintWindowFlag::CoverageMode : 0 )  );
 	}
 
+	// PipeWire is the remote view; preserve the compositor's cursor semantics.
+	if (pFocus->inputFocusWindow && pFocus->cursor && ShouldDrawCursor())
+		pFocus->cursor->paint(pFocus->inputFocusWindow,
+		    pFocus->focusWindow == pFocus->inputFocusWindow ? fit : nullptr, &frameInfo);
+
 	gamescope::Rc<CVulkanTexture> pRGBTexture = s_pPipewireBuffer->texture->isYcbcr()
 		? vulkan_acquire_capture_texture( uWidth, uHeight, false, vulkan_get_rgb10_capture_format() )
 		: gamescope::Rc<CVulkanTexture>{ s_pPipewireBuffer->texture };
@@ -3049,7 +3110,18 @@ static void paint_pipewire()
 
 		push_pipewire_buffer( s_pPipewireBuffer );
 		s_pPipewireBuffer = nullptr;
+	s_ulLastFocusCommitId = ulFocusCommitId;
+	s_ulLastOverrideCommitId = ulOverrideCommitId;
+	s_ulLastUnderlayCommitId = ulUnderlayCommitId;
+	s_ulLastDecorationCommitId = ulDecorationCommitId;
+		s_ulLastVisualState = visualState;
+		if (fromReady) { s_bReadyCadence = true; s_ulLastReadyExport = captureNow; }
+		if (capturePeriod)
+			s_ulNextCaptureDeadline = s_ulNextCaptureDeadline && s_ulNextCaptureDeadline + capturePeriod > captureNow
+			    ? s_ulNextCaptureDeadline + capturePeriod : captureNow + capturePeriod;
+		return true;
 	}
+	return false;
 }
 #endif
 
@@ -8094,6 +8166,10 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
 
 	w->commit_queue.erase( w->commit_queue.begin(), selected );
 	w->receivedDoneCommit = true;
+#if HAVE_PIPEWIRE
+	if (ags_capture_on_ready() && pipewire_is_streaming())
+		paint_pipewire(true);
+#endif
 	return gamescope::CommitQueue::SelectionResult::Ready;
 }
 

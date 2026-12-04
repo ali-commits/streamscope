@@ -306,6 +306,8 @@ static void dispatch_nudge(struct pipewire_state *state, int fd)
 		if (ret < 0) {
 			pwr_log.errorf("pw_stream_update_params failed");
 		}
+		// AGS: a static picture must still be exported once at the new size.
+		state->capture_generation.fetch_add(1);
 	}
 
 	struct pipewire_buffer *buffer = in_buffer.exchange(nullptr);
@@ -359,6 +361,7 @@ static void stream_handle_state_changed(void *data, enum pw_stream_state old_str
 		state->seq = 0;
 		break;
 	case PW_STREAM_STATE_STREAMING:
+		state->capture_generation.fetch_add(1);
 		state->streaming = true;
 		break;
 	case PW_STREAM_STATE_ERROR:
@@ -781,6 +784,11 @@ bool init_pipewire(void)
 uint32_t get_pipewire_stream_node_id(void)
 {
 	return pipewire_state.stream_node_id;
+}
+
+uint64_t pipewire_capture_generation()
+{
+	return pipewire_state.capture_generation.load();
 }
 
 bool pipewire_is_streaming()
