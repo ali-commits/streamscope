@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
+#include <optional>
 
 // AGS: the cursor apart from the picture.
 // The host passes AGS_CURSOR_FD, a SOCK_SEQPACKET socket, and sets the root property
@@ -12,6 +14,22 @@ namespace ags_cursor
 {
 	// Larger images stay in the picture; a record must fit one socket buffer.
 	constexpr int k_nMaxSide = 128;
+
+	struct ImageGeometry
+	{
+		int width, height, hotX, hotY;
+		bool operator==( const ImageGeometry & ) const = default;
+	};
+
+	inline std::optional<ImageGeometry> ScaleImage( const ImageGeometry &image, float scale )
+	{
+		const int width = std::lround( image.width * scale );
+		const int height = std::lround( image.height * scale );
+		if ( width < 1 || height < 1 || width > k_nMaxSide || height > k_nMaxSide )
+			return {};
+		return ImageGeometry{ width, height,
+			(int)std::lround( image.hotX * scale ), (int)std::lround( image.hotY * scale ) };
+	}
 
 	struct State
 	{

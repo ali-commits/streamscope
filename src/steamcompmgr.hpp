@@ -70,10 +70,10 @@ public:
 	int y() const;
 	uint64_t captureImageSerial() const { return m_ulImageSerial; }
 
-	// With pExportX, computes the hotspot's picture position and adds no layer.
+	// With export outputs, computes the hotspot position and cursor scale without adding a layer.
 	// Returns whether a cursor would be drawn.
 	bool paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, FrameInfo_t *frameInfo,
-		float *pExportX = nullptr, float *pExportY = nullptr);
+		float *pExportX = nullptr, float *pExportY = nullptr, float *pExportScale = nullptr);
 	void setDirty();
 
 	// Will take ownership of data.

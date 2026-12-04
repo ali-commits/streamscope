@@ -2385,7 +2385,7 @@ void MouseCursor::GetDesiredSize( int& nWidth, int &nHeight )
 }
 
 bool MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, struct FrameInfo_t *frameInfo,
-	float *pExportX, float *pExportY)
+	float *pExportX, float *pExportY, float *pExportScale)
 {
 	if ( m_imageEmpty || wlserver.bCursorHidden )
 		return false;
@@ -2446,6 +2446,7 @@ bool MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 	{
 		*pExportX = scaledX;
 		*pExportY = scaledY;
+		*pExportScale = cursor_scale;
 		return true;
 	}
 
@@ -2913,28 +2914,48 @@ static bool ags_export_cursor( global_focus_t *pFocus, steamcompmgr_win_t *fit, 
 		const uint32_t uBackupHeight = currentOutputHeight;
 		currentOutputWidth = uWidth;
 		currentOutputHeight = uHeight;
-		float x = 0, y = 0;
-		// shortcut: --cursor-scale-height is not applied apart; AGS does not pass it.
+		float x = 0, y = 0, scale = 1;
 		const bool bDrawn = cursor->paint( pFocus->inputFocusWindow,
-			pFocus->focusWindow == pFocus->inputFocusWindow ? fit : nullptr, frameInfo, &x, &y );
+			pFocus->focusWindow == pFocus->inputFocusWindow ? fit : nullptr, frameInfo, &x, &y, &scale );
 		currentOutputWidth = uBackupWidth;
 		currentOutputHeight = uBackupHeight;
-		bApart = !bDrawn || !cursor->agsPixels().empty();
-		if ( bDrawn && bApart )
+		const ags_cursor::ImageGeometry source{
+			cursor->agsWidth(), cursor->agsHeight(), cursor->hotspotX(), cursor->hotspotY() };
+		const auto geometry = ags_cursor::ScaleImage( source, scale );
+		bApart = !bDrawn || geometry.has_value();
+		if ( bDrawn && geometry )
 		{
+			static uint64_t s_ulSourceSerial = 0;
+			static uint64_t s_ulExportSerial = 0;
+			static ags_cursor::ImageGeometry s_exported{};
+			static std::vector<uint32_t> s_scaledPixels;
+			const bool bResize = source.width != geometry->width || source.height != geometry->height;
+			if ( s_ulSourceSerial != cursor->captureImageSerial() || s_exported != *geometry )
+			{
+				s_ulSourceSerial = cursor->captureImageSerial();
+				s_exported = *geometry;
+				++s_ulExportSerial;
+				if ( bResize )
+				{
+					s_scaledPixels.resize( (size_t)geometry->width * geometry->height );
+					stbir_resize_uint8_srgb( (const unsigned char *)cursor->agsPixels().data(),
+						source.width, source.height, 0, (unsigned char *)s_scaledPixels.data(),
+						geometry->width, geometry->height, 0, 4, 3, STBIR_FLAG_ALPHA_PREMULTIPLIED );
+				}
+			}
 			state.bVisible = true;
-			state.ulSerial = cursor->captureImageSerial();
+			state.ulSerial = s_ulExportSerial;
 			state.nX = (int32_t)x;
 			state.nY = (int32_t)y;
-			state.nWidth = cursor->agsWidth();
-			state.nHeight = cursor->agsHeight();
-			state.nHotX = cursor->hotspotX();
-			state.nHotY = cursor->hotspotY();
-			state.pPixels = cursor->agsPixels().data();
+			state.nWidth = geometry->width;
+			state.nHeight = geometry->height;
+			state.nHotX = geometry->hotX;
+			state.nHotY = geometry->hotY;
+			state.pPixels = bResize ? s_scaledPixels.data() : cursor->agsPixels().data();
 		}
 	}
 	ags_cursor::Publish( state, get_time_in_nanos() );
-	return bApart;
+	return bApart && ags_cursor::Available();
 }
 
 static bool paint_pipewire(bool fromReady = false)

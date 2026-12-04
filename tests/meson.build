@@ -44,3 +44,6 @@ endif
 
 ags_output_mode_test = executable('ags_output_mode_test', 'test_ags_output_mode.cpp')
 test('ags_output_mode', ags_output_mode_test)
+
+ags_cursor_test = executable('ags_cursor_test', 'test_ags_cursor.cpp', include_directories: srcdir)
+test('ags_cursor', ags_cursor_test)
