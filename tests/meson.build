@@ -41,3 +41,6 @@ if get_option('enable_gamescope_wsi_layer')
 	test('present_timing', present_timing_layer_tests, args: ['[present_timing]'])
 	test('present_timing_layer', present_timing_layer_tests, args: ['[present_timing_layer]'])
 endif
+
+ags_output_mode_test = executable('ags_output_mode_test', 'test_ags_output_mode.cpp')
+test('ags_output_mode', ags_output_mode_test)

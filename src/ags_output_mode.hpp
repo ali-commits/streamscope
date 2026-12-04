@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <cstdint>
+#include <span>
+
+namespace ags_output
+{
+	struct Mode
+	{
+		uint32_t width, height;
+		int refresh_mhz, game_width, game_height;
+		unsigned hdr;
+
+		bool operator==(const Mode &) const = default;
+	};
+
+	struct Change
+	{
+		Mode mode;
+		const char *reason = nullptr;
+	};
+
+	inline Change parse(std::span<const uint32_t> values, Mode current)
+	{
+		if (values.size() < 5 || values.size() > 7 ||
+		    values[0] > 8192 || values[1] > 8192 || values[2] > 240 ||
+		    values[3] > 8192 || values[4] > 8192)
+			return {current, "mode"};
+
+		const unsigned hdr = values.size() >= 6 ? values[5] : 0;
+		if (hdr > 2)
+			return {current, "mode"};
+		// The PipeWire node advertises a launch-time format set. Changing its bit
+		// depth would also require retiring buffers shared with the compositor
+		// and coordinating new import caps with the capture worker.
+		if (hdr != 0 && hdr != current.hdr)
+			return {current, "hdr"};
+
+		if (values[0] >= 2 && values[1] >= 2)
+		{
+			current.width = values[0] & ~1u;
+			current.height = values[1] & ~1u;
+		}
+		if (values[2] != 0)
+			current.refresh_mhz = int(values[2]) * 1000;
+		if (values[3] >= 2 && values[4] >= 2)
+		{
+			current.game_width = int(values[3] & ~1u);
+			current.game_height = int(values[4] & ~1u);
+		}
+		return {current};
+	}
+}
