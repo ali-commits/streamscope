@@ -16,6 +16,7 @@ struct pipewire_state {
 	struct pw_stream *stream;
 	uint32_t stream_node_id;
 	std::atomic<bool> streaming;
+	std::atomic<uint64_t> capture_generation;
 	struct spa_video_info_raw video_info;
 	struct spa_gamescope gamescope_info;
 	uint64_t focus_appid;
@@ -59,6 +60,7 @@ bool init_pipewire(void);
 uint32_t get_pipewire_stream_node_id(void);
 struct pipewire_buffer *dequeue_pipewire_buffer(void);
 bool pipewire_is_streaming();
+uint64_t pipewire_capture_generation();
 void pipewire_destroy_buffer(struct pipewire_buffer *buffer);
 void push_pipewire_buffer(struct pipewire_buffer *buffer);
 void nudge_pipewire(void);

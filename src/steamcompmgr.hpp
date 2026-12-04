@@ -68,6 +68,7 @@ public:
 
 	int x() const;
 	int y() const;
+	uint64_t captureImageSerial() const { return m_ulImageSerial; }
 
 	void paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, FrameInfo_t *frameInfo);
 	void setDirty();
