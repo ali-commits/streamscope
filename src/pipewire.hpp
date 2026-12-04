@@ -59,6 +59,8 @@ struct pipewire_buffer {
 	uint64_t capture_started_ns = 0;
 	uint64_t capture_completed_ns = 0;
 	uint64_t content_commit_id = 0;
+	// AGS: arrival of the game commit first exported in this frame, else 0 (never stale).
+	uint64_t content_arrival_ns = 0;
 	uint64_t content_ready_ns = 0;
 	uint64_t content_latched_ns = 0;
 	uint64_t content_desired_present_ns = 0;

@@ -3049,6 +3049,11 @@ static bool paint_pipewire(bool fromReady = false)
 	gamescope::Rc<commit_t> agsContentCommit;
 	if (pFocus->focusWindow) get_window_last_done_commit(pFocus->focusWindow, agsContentCommit);
 	s_pPipewireBuffer->content_commit_id = agsContentCommit ? agsContentCommit->commitID : 0;
+	// Present time only on the first export of a game commit; cursor, overlay or a new
+	// consumer re-export of the same commit carries none. Commit IDs only grow.
+	static uint64_t s_ulLastExportedContentCommit = 0;
+	s_pPipewireBuffer->content_arrival_ns = agsContentCommit && agsContentCommit->commitID != s_ulLastExportedContentCommit
+	    ? agsContentCommit->arrival_time : 0;
 	s_pPipewireBuffer->content_ready_ns = agsContentCommit ? agsContentCommit->present_time : 0;
 	s_pPipewireBuffer->content_latched_ns = agsContentCommit ? agsContentCommit->latch_time : 0;
 	s_pPipewireBuffer->content_desired_present_ns = agsContentCommit ? agsContentCommit->present_timing.target : 0;
@@ -3118,6 +3123,8 @@ static bool paint_pipewire(bool fromReady = false)
 		s_pPipewireBuffer->capture_started_ns = ulCaptureStartedNs;
 		s_pPipewireBuffer->capture_completed_ns = get_time_in_nanos();
 
+		if ( s_pPipewireBuffer->content_commit_id )
+			s_ulLastExportedContentCommit = s_pPipewireBuffer->content_commit_id;
 		push_pipewire_buffer( s_pPipewireBuffer );
 		s_pPipewireBuffer = nullptr;
 	s_ulLastFocusCommitId = ulFocusCommitId;
@@ -8689,6 +8696,7 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 		return;
 	}
 
+	newCommit->arrival_time = reslistentry.arrival_ns;
 	newCommit->bOverrideContent = reslistentry.surf == w->override_surface();
 	newCommit->pAcquirePoint = reslistentry.pAcquirePoint;
 	if ( newCommit->bOverrideContent )

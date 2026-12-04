@@ -19,6 +19,8 @@
 #include <spa/debug/format.h>
 
 static LogScope pwr_log("pipewire");
+// spa_meta_header DTS (PTS + dts_offset) is the game commit's CLOCK_MONOTONIC arrival.
+#define AGS_PRESENT_ORIGIN "monotonic-commit-arrival-dts-v1"
 static const char *ags_pts_origin() {
     const char *mode = getenv("AGS_CAPTURE_TIMESTAMP_MODE");
     return mode && strcmp(mode, "start") == 0
@@ -235,7 +237,11 @@ static void copy_buffer(struct pipewire_state *state, struct pipewire_buffer *bu
 		header->flags = (needs_reneg ? SPA_META_HEADER_FLAG_CORRUPTED : 0) | (buffer->source_hdr ? AGS_META_HEADER_FLAG_SOURCE_HDR : 0);
 		// GStreamer's pipewiresrc keeps seq (buffer offset) and drops unknown flag bits.
 		header->seq = state->seq++ | (buffer->source_hdr ? AGS_SEQ_SOURCE_HDR : 0);
-		header->dts_offset = 0;
+		// AGS present time: pipewiresrc sets DTS = PTS + dts_offset when the sum is non-zero,
+		// so DTS becomes the commit arrival, or stays unset (sum 0) when this frame has none.
+		const uint64_t present = buffer->content_arrival_ns;
+		header->dts_offset = !capture_time ? 0
+			: present && present <= capture_time ? int64_t(present - capture_time) : -int64_t(capture_time);
 	}
 
 	float *requested_size_scale = (float *) spa_buffer_find_meta_data(spa_buffer, SPA_META_requested_size_scale, sizeof(*requested_size_scale));
@@ -348,8 +354,8 @@ static void dispatch_nudge(struct pipewire_state *state, int fd)
 				clock_gettime(CLOCK_MONOTONIC, &published);
 				clock_gettime(CLOCK_MONOTONIC_RAW, &raw);
 				if (FILE *trace = fopen(trace_path, "a")) {
-					fprintf(trace, "{\"commit_id\":%llu,\"content_ready_ns\":%llu,\"content_latched_ns\":%llu,\"desired_present_ns\":%llu,\"capture_started_ns\":%llu,\"capture_completed_ns\":%llu,\"publish_ns\":%llu,\"raw_ns\":%llu}\n",
-                        (unsigned long long)buffer->content_commit_id, (unsigned long long)buffer->content_ready_ns,
+					fprintf(trace, "{\"commit_id\":%llu,\"content_arrival_ns\":%llu,\"content_ready_ns\":%llu,\"content_latched_ns\":%llu,\"desired_present_ns\":%llu,\"capture_started_ns\":%llu,\"capture_completed_ns\":%llu,\"publish_ns\":%llu,\"raw_ns\":%llu}\n",
+                        (unsigned long long)buffer->content_commit_id, (unsigned long long)buffer->content_arrival_ns, (unsigned long long)buffer->content_ready_ns,
                         (unsigned long long)buffer->content_latched_ns, (unsigned long long)buffer->content_desired_present_ns,
 						(unsigned long long)buffer->capture_started_ns, (unsigned long long)buffer->capture_completed_ns,
 						(unsigned long long)(uint64_t(published.tv_sec) * 1000000000ULL + published.tv_nsec),
@@ -770,6 +776,7 @@ bool init_pipewire(void)
 		pw_properties_new(
 			PW_KEY_MEDIA_CLASS, "Video/Source",
 			"ags.capture.pts-origin", ags_pts_origin(),
+			"ags.capture.present-origin", AGS_PRESENT_ORIGIN,
 			nullptr));
 	if (!state->stream) {
 		pwr_log.errorf("pw_stream_new failed");
@@ -812,6 +819,7 @@ bool init_pipewire(void)
 	}
 
 	pwr_log.infof("AGS_CAPTURE_PTS_ORIGIN=%s", ags_pts_origin());
+	pwr_log.infof("AGS_CAPTURE_PRESENT_ORIGIN=%s", AGS_PRESENT_ORIGIN);
 	pwr_log.infof("stream available on node ID: %u", state->stream_node_id);
 
 	std::thread thread(run_pipewire, state);

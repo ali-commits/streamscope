@@ -177,6 +177,7 @@ ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf )
 		std::move( pAcquirePoint ),
 		std::move( pReleasePoint ),
 	};
+	newEntry.arrival_ns = get_time_in_nanos();
 	newEntry.damageExtents = *pixman_region32_extents( &surf->buffer_damage );
 	if ( wl_surf->x11_surface && wl_surf->x11_surface->override_surface && wl_surf->x11_surface->override_surface != surf )
 	{
