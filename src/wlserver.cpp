@@ -1,3 +1,4 @@
+#include "ags_ready.hpp"
 #include <xkbcommon/xkbcommon-keysyms.h>
 #define _GNU_SOURCE 1
 
@@ -2060,6 +2061,12 @@ static void xdg_surface_map(struct wl_listener *listener, void *data) {
 		wl_container_of(listener, info, map);
 
 	info->mapped = true;
+	if (ags_ready::fd >= 0)
+	{
+		pid_t pid = -1;
+		wl_client_get_credentials(wl_resource_get_client(info->main_surface.load()->resource), &pid, nullptr, nullptr);
+		ags_ready::mapped(info->win->seq, pid, info->win->appID);
+	}
 	wlserver.xdg_dirty = true;
 }
 
@@ -2117,7 +2124,7 @@ wlserver_xdg_surface_info* waylandy_type_surface_new(struct wl_client *client, s
 	{
 		pid_t nPid = 0;
 		wl_client_get_credentials( client, &nPid, nullptr, nullptr );
-		window->appID = gamescope::Process::GetAppIdFromPid( nPid );
+			window->appID = gamescope::Process::GetAppIdFromPid( nPid );
 	}
 	window->_window_types.emplace<steamcompmgr_xdg_win_t>();
 
