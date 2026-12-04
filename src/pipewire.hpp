@@ -53,7 +53,16 @@ struct pipewire_buffer {
 	// We pass the buffer to the steamcompmgr thread for copying. This is set
 	// to true if the buffer is currently owned by the steamcompmgr thread.
 	bool copying;
+	// AGS: CLOCK_MONOTONIC boundaries, carried unchanged across thread handoff.
+	uint64_t capture_started_ns = 0;
+	uint64_t capture_completed_ns = 0;
+	uint64_t content_commit_id = 0;
+	uint64_t content_ready_ns = 0;
+	uint64_t content_latched_ns = 0;
+	uint64_t content_desired_present_ns = 0;
+
 };
+
 
 bool init_pipewire(void);
 uint32_t get_pipewire_stream_node_id(void);
