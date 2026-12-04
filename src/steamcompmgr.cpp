@@ -667,7 +667,12 @@ static void
 update_screenshot_color_mgmt()
 {
 	create_color_mgmt_luts(k_ScreenshotColorMgmt, g_ScreenshotColorMgmtLuts);
-	create_color_mgmt_luts(k_ScreenshotColorMgmtHDR, g_ScreenshotColorMgmtLutsHDR);
+	// AGS: SDR content in the PQ capture follows --hdr-sdr-content-nits and
+	// keeps its BT.709 colours instead of being stretched to BT.2020.
+	gamescope_color_mgmt_t hdr = k_ScreenshotColorMgmtHDR;
+	hdr.sdrGamutWideness = 0.f;
+	hdr.flSDROnHDRBrightness = g_ColorMgmt.pending.flSDROnHDRBrightness;
+	create_color_mgmt_luts(hdr, g_ScreenshotColorMgmtLutsHDR);
 }
 
 bool set_color_sdr_gamut_wideness( float flVal )
