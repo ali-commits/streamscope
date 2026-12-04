@@ -108,6 +108,7 @@ src = [
   'Script/Script.cpp',
   'BufferMemo.cpp',
   'steamcompmgr.cpp',
+  'ags_cursor.cpp',
   'convar.cpp',
   'convar_script.cpp',
   'commit.cpp',

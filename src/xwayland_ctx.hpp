@@ -175,6 +175,7 @@ struct xwayland_ctx_t final : public gamescope::IWaitable
 
 		Atom gamescopeXWaylandModeControl;
 		Atom agsOutputMode;
+		Atom agsCursorApart;
 
 		Atom gamescopeFPSLimit;
 		Atom gamescopeKeyboardLayout;

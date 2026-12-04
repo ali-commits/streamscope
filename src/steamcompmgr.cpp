@@ -112,6 +112,7 @@
 
 static const int g_nBaseCursorScale = 36;
 
+#include "ags_cursor.hpp"
 #if HAVE_PIPEWIRE
 #include "pipewire.hpp"
 #endif
@@ -2313,6 +2314,17 @@ bool MouseCursor::getTexture()
 
 	m_imageEmpty = bNoCursor;
 
+	m_agsPixels.clear();
+	m_agsWidth = m_agsHeight = 0;
+	if ( !bNoCursor && nContentWidth <= ags_cursor::k_nMaxSide && nContentHeight <= ags_cursor::k_nMaxSide )
+	{
+		m_agsWidth = nContentWidth;
+		m_agsHeight = nContentHeight;
+		m_agsPixels.resize( (size_t)nContentWidth * nContentHeight );
+		for ( int i = 0; i < nContentHeight; i++ )
+			memcpy( &m_agsPixels[(size_t)i * nContentWidth], &cursorBuffer[(size_t)i * surfaceWidth], (size_t)nContentWidth * 4 );
+	}
+
 	m_dirty = false;
 	updateCursorFeedback();
 
@@ -2370,17 +2382,18 @@ void MouseCursor::GetDesiredSize( int& nWidth, int &nHeight )
 	nHeight = nSize;
 }
 
-void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, struct FrameInfo_t *frameInfo)
+bool MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, struct FrameInfo_t *frameInfo,
+	float *pExportX, float *pExportY)
 {
 	if ( m_imageEmpty || wlserver.bCursorHidden )
-		return;
+		return false;
 
 	int winX = x();
 	int winY = y();
 
 	// Also need new texture
 	if (!getTexture()) {
-		return;
+		return false;
 	}
 
 	int32_t sourceWidth = window->GetGeometry().nWidth;
@@ -2427,6 +2440,13 @@ void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 		scaledY += ((sourceHeight / 2) - winY) * currentScaleRatio_y;
 	}
 
+	if ( pExportX && pExportY )
+	{
+		*pExportX = scaledX;
+		*pExportY = scaledY;
+		return true;
+	}
+
 	bool bNested = GetBackend()->GetCurrentMouseConnector() && GetBackend()->GetCurrentMouseConnector()->GetNestedHints();
 	if ( !bNested )
 	{
@@ -2437,7 +2457,7 @@ void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 
 	FrameInfo_t::Layer_t *layer = frameInfo->layers.push();
 	if ( !layer )
-		return;
+		return false;
 
 	layer->opacity = 1.0;
 
@@ -2459,6 +2479,7 @@ void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 	layer->colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
 
 	layer->eAlphaBlendingMode = cv_overlay_unmultiplied_alpha ? ALPHA_BLENDING_MODE_COVERAGE : ALPHA_BLENDING_MODE_PREMULTIPLIED;
+	return true;
 }
 
 void MouseCursor::updateCursorFeedback( bool bForce )
@@ -2874,6 +2895,45 @@ static bool ags_capture_on_ready()
     return enabled;
 }
 
+// AGS: send the cursor to a receiver that draws it. Returns whether the picture leaves
+// it out: false keeps a cursor too large for a record in the picture.
+static bool ags_export_cursor( global_focus_t *pFocus, steamcompmgr_win_t *fit, FrameInfo_t *frameInfo, uint32_t uWidth, uint32_t uHeight )
+{
+	MouseCursor *cursor = pFocus->cursor;
+	ags_cursor::State state;
+	state.uOutputWidth = uWidth;
+	state.uOutputHeight = uHeight;
+	bool bApart = true;
+	if ( cursor && pFocus->inputFocusWindow && ShouldDrawCursor() )
+	{
+		const uint32_t uBackupWidth = currentOutputWidth;
+		const uint32_t uBackupHeight = currentOutputHeight;
+		currentOutputWidth = uWidth;
+		currentOutputHeight = uHeight;
+		float x = 0, y = 0;
+		// shortcut: --cursor-scale-height is not applied apart; AGS does not pass it.
+		const bool bDrawn = cursor->paint( pFocus->inputFocusWindow,
+			pFocus->focusWindow == pFocus->inputFocusWindow ? fit : nullptr, frameInfo, &x, &y );
+		currentOutputWidth = uBackupWidth;
+		currentOutputHeight = uBackupHeight;
+		bApart = !bDrawn || !cursor->agsPixels().empty();
+		if ( bDrawn && bApart )
+		{
+			state.bVisible = true;
+			state.ulSerial = cursor->captureImageSerial();
+			state.nX = (int32_t)x;
+			state.nY = (int32_t)y;
+			state.nWidth = cursor->agsWidth();
+			state.nHeight = cursor->agsHeight();
+			state.nHotX = cursor->hotspotX();
+			state.nHotY = cursor->hotspotY();
+			state.pPixels = cursor->agsPixels().data();
+		}
+	}
+	ags_cursor::Publish( state, get_time_in_nanos() );
+	return bApart;
+}
+
 static bool paint_pipewire(bool fromReady = false)
 {
 	static struct pipewire_buffer *s_pPipewireBuffer = nullptr;
@@ -2956,6 +3016,16 @@ static bool paint_pipewire(bool fromReady = false)
 	if ( !bAppIdMatches )
 		return false;
 
+	if ( pFocus->cursor )
+	{
+		pFocus->cursor->UpdatePosition();
+		pFocus->cursor->undirty();
+	}
+	// Before the cadence checks: the cursor moves on every vblank, the picture need not.
+	const bool bCursorApart = ags_cursor::Available() && ags_cursor::Requested()
+		&& ags_export_cursor( pFocus, pFocus->overrideWindow, &frameInfo,
+			s_pPipewireBuffer->texture->width(), s_pPipewireBuffer->texture->height() );
+
 	// If the commits are the same as they were last time, don't repaint and don't push a new buffer on the stream.
 	static uint64_t s_ulLastFocusCommitId = 0;
 	static uint64_t s_ulLastOverrideCommitId = 0;
@@ -3018,9 +3088,8 @@ static bool paint_pipewire(bool fromReady = false)
 		appendVisual(window_last_done_commit_id(pFocus->overlayWindow));
 		appendVisual(pFocus->overlayWindow->opacity);
 	}
-	if (pFocus->cursor) {
-		pFocus->cursor->UpdatePosition();
-		pFocus->cursor->undirty();
+	appendVisual(bCursorApart);
+	if (pFocus->cursor && !bCursorApart) {
 		appendVisual(pFocus->cursor->captureImageSerial());
 		appendVisual(pFocus->cursor->x()); appendVisual(pFocus->cursor->y());
 		appendVisual(pFocus->cursor->isHidden());
@@ -3091,7 +3160,7 @@ static bool paint_pipewire(bool fromReady = false)
 	}
 
 	// PipeWire is the remote view; preserve the compositor's cursor semantics.
-	if (pFocus->inputFocusWindow && pFocus->cursor && ShouldDrawCursor())
+	if (!bCursorApart && pFocus->inputFocusWindow && pFocus->cursor && ShouldDrawCursor())
 		pFocus->cursor->paint(pFocus->inputFocusWindow,
 		    pFocus->focusWindow == pFocus->inputFocusWindow ? fit : nullptr, &frameInfo);
 
@@ -7420,6 +7489,13 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 			hasRepaint = true;
 		}
 	}
+	// AGS: 1 while the host's receiver draws the cursor (AGS_CURSOR_FD).
+	if ( ev->atom == ctx->atoms.agsCursorApart )
+	{
+		ags_cursor::SetRequested( get_prop( ctx, ctx->root, ctx->atoms.agsCursorApart, 0 ) != 0 );
+		xwm_log.infof( "AGS_CURSOR_APART %d", ags_cursor::Requested() && ags_cursor::Available() );
+		hasRepaint = true;
+	}
 	if ( ev->atom == ctx->atoms.gamescopeFPSLimit )
 	{
 		g_nSteamCompMgrTargetFPS = get_prop( ctx, ctx->root, ctx->atoms.gamescopeFPSLimit, 0 );
@@ -9294,6 +9370,7 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
 
 	ctx->atoms.gamescopeXWaylandModeControl = XInternAtom( ctx->dpy, "GAMESCOPE_XWAYLAND_MODE_CONTROL", false );
 	ctx->atoms.agsOutputMode = XInternAtom( ctx->dpy, "AGS_OUTPUT_MODE", false );
+	ctx->atoms.agsCursorApart = XInternAtom( ctx->dpy, "AGS_CURSOR_APART", false );
 	ctx->atoms.gamescopeFPSLimit = XInternAtom( ctx->dpy, "GAMESCOPE_FPS_LIMIT", false );
 	ctx->atoms.gamescopeKeyboardLayout = XInternAtom( ctx->dpy, "GAMESCOPE_KEYBOARD_LAYOUT", false );
 	ctx->atoms.gamescopeLimiterFeedback = XInternAtom( ctx->dpy, "GAMESCOPE_LIMITER_FEEDBACK", false );
