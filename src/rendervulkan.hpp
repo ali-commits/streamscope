@@ -492,7 +492,7 @@ void vulkan_update_luts(const gamescope::Rc<CVulkanTexture>& lut1d, const gamesc
 
 gamescope::Rc<CVulkanTexture> vulkan_get_hacky_blank_texture();
 
-std::optional<uint64_t> vulkan_screenshot( const struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, gamescope::Rc<CVulkanTexture> pYUVOutTexture );
+std::optional<uint64_t> vulkan_screenshot( const struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, gamescope::Rc<CVulkanTexture> pYUVOutTexture, gamescope::Rc<CVulkanTexture> pP010Out = nullptr );
 
 struct wlr_renderer *vulkan_renderer_create( void );
 
@@ -624,6 +624,7 @@ enum ShaderType {
 	SHADER_TYPE_NIS,
 	SHADER_TYPE_NIS_HDR_LINEAR,
 	SHADER_TYPE_RGB_TO_NV12,
+	SHADER_TYPE_RGB_TO_P010,
 	SHADER_TYPE_SGSR,
 
 	SHADER_TYPE_COUNT

@@ -34,6 +34,7 @@ struct pipewire_buffer {
 	struct spa_video_info_raw video_info;
 	struct spa_gamescope gamescope_info;
 	gamescope::OwningRc<CVulkanTexture> texture;
+	gamescope::OwningRc<CVulkanTexture> p010;
 
 	// Only used for SPA_DATA_MemFd
 	struct {
@@ -53,7 +54,14 @@ struct pipewire_buffer {
 	// We pass the buffer to the steamcompmgr thread for copying. This is set
 	// to true if the buffer is currently owned by the steamcompmgr thread.
 	bool copying;
+	// AGS: the focused game layer of a P010 capture is HDR, not SDR mapped to PQ.
+	bool source_hdr = false;
+
 };
+
+// AGS: spa_meta_header.flags bit on P010 buffers. Set: HDR game. Clear: SDR game.
+#define AGS_META_HEADER_FLAG_SOURCE_HDR (1u << 16)
+#define AGS_SEQ_SOURCE_HDR (1ull << 62)
 
 bool init_pipewire(void);
 uint32_t get_pipewire_stream_node_id(void);

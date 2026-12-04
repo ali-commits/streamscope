@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: MIT
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 1) writeonly uniform image2D outputData;
+layout(binding = 3) uniform sampler2D inputs[1];
+
+vec4 packWords(vec2 codes) {
+    uvec2 words = uvec2(round(codes)) << 6;
+    return vec4(words.x & 255u, words.x >> 8, words.y & 255u, words.y >> 8) / 255.0;
+}
+
+void main() {
+    ivec2 block = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = textureSize(inputs[0], 0);
+    if (any(greaterThanEqual(block, size / 2))) return;
+    const vec3 coeff = vec3(0.2627, 0.6780, 0.0593);
+    vec3 average = vec3(0.0);
+    for (int row = 0; row < 2; ++row) {
+        ivec2 first = block * 2 + ivec2(0, row);
+        vec3 left = texelFetch(inputs[0], first, 0).rgb;
+        vec3 right = texelFetch(inputs[0], first + ivec2(1, 0), 0).rgb;
+        average += (left + right) * 0.25;
+        vec2 y = vec2(dot(left, coeff), dot(right, coeff));
+        imageStore(outputData, ivec2(block.x, first.y), packWords(64.0 + y * 876.0));
+    }
+    float y = dot(average, coeff);
+    vec2 cbcr = (average.br - y) / (2.0 * (1.0 - coeff.br));
+    imageStore(outputData, block + ivec2(0, size.y), packWords(512.0 + cbcr * 896.0));
+}

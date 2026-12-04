@@ -51,6 +51,7 @@
 #include "cs_nis_hdr_linear.h"
 #include "cs_nis_hdr_linear_fp16.h"
 #include "cs_rgb_to_nv12.h"
+#include "cs_rgb_to_p010.h"
 #include "cs_sgsr.h"
 
 #define A_CPU
@@ -990,6 +991,7 @@ bool CVulkanDevice::createShaders()
 		SHADER(NIS_HDR_LINEAR, cs_nis_hdr_linear);
 	}
 	SHADER(RGB_TO_NV12, cs_rgb_to_nv12);
+	SHADER(RGB_TO_P010, cs_rgb_to_p010);
 	SHADER(SGSR, cs_sgsr);
 #undef SHADER
 
@@ -1222,6 +1224,7 @@ void CVulkanDevice::compileAllPipelines(std::stop_token st)
 	SHADER(NIS, 1, 1, 1);
 	SHADER(NIS_HDR_LINEAR, 1, 1, 1);
 	SHADER(RGB_TO_NV12, 1, 1, 1);
+	SHADER(RGB_TO_P010, 1, 1, 1);
 	SHADER(SGSR, 1, 1, 1);
 #undef SHADER
 
@@ -1683,6 +1686,9 @@ void CVulkanCmdBuffer::bindTarget(gamescope::Rc<CVulkanTexture> target)
 
 void CVulkanCmdBuffer::clearState()
 {
+	// A direct P010 dispatch may be the first pass in this command buffer.
+	m_shaperLut.fill(nullptr);
+	m_lut3D.fill(nullptr);
 	for (auto& texture : m_boundTextures)
 		texture = nullptr;
 
@@ -4191,7 +4197,7 @@ void bind_all_layers(CVulkanCmdBuffer* cmdBuffer, const struct FrameInfo_t *fram
 	}
 }
 
-std::optional<uint64_t> vulkan_screenshot( const struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, gamescope::Rc<CVulkanTexture> pYUVOutTexture )
+std::optional<uint64_t> vulkan_screenshot( const struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, gamescope::Rc<CVulkanTexture> pYUVOutTexture, gamescope::Rc<CVulkanTexture> pP010Out )
 {
 	EOTF outputTF = frameInfo->outputEncodingEOTF;
 	if (!frameInfo->applyOutputColorMgmt)
@@ -4199,17 +4205,39 @@ std::optional<uint64_t> vulkan_screenshot( const struct FrameInfo_t *frameInfo, 
 
 	auto cmdBuffer = g_device.commandBuffer();
 
-	for (uint32_t i = 0; i < EOTF_Count; i++)
-		cmdBuffer->bindColorMgmtLuts(i, frameInfo->shaperLut[i], frameInfo->lut3D[i]);
-
-	cmdBuffer->bindPipeline( g_device.pipeline(SHADER_TYPE_BLIT, frameInfo->layers.count(), frameInfo->ycbcrMask(), 0u, frameInfo->colorspaceMask(), outputTF ));
-	bind_all_layers(cmdBuffer.get(), frameInfo);
-	cmdBuffer->bindTarget(pScreenshotTexture);
-	cmdBuffer->uploadConstants<BlitPushData_t>(frameInfo);
-
 	const int pixelsPerGroup = 8;
+	// A single opaque PQ game surface already has the screenshot's target
+	// encoding. For an exact full-frame view, sample those codes directly.
+	bool directPQ = false;
+	if (pP010Out && frameInfo->layers.count() == 1) {
+		const auto &layer = frameInfo->layers.get(0);
+		directPQ = layer.tex && !layer.isYcbcr() && !layer.ctm && layer.opacity == 1.0f &&
+		    layer.colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ &&
+		    layer.scale.x == 1.0f && layer.scale.y == 1.0f && layer.offset.x == 0.0f && layer.offset.y == 0.0f &&
+		    layer.tex->width() == currentOutputWidth && layer.tex->height() == currentOutputHeight;
+	}
+	if (!directPQ) {
+		for (uint32_t i = 0; i < EOTF_Count; i++)
+			cmdBuffer->bindColorMgmtLuts(i, frameInfo->shaperLut[i], frameInfo->lut3D[i]);
 
-	cmdBuffer->dispatch(div_roundup(currentOutputWidth, pixelsPerGroup), div_roundup(currentOutputHeight, pixelsPerGroup));
+		cmdBuffer->bindPipeline( g_device.pipeline(SHADER_TYPE_BLIT, frameInfo->layers.count(), frameInfo->ycbcrMask(), 0u, frameInfo->colorspaceMask(), outputTF ));
+		bind_all_layers(cmdBuffer.get(), frameInfo);
+		cmdBuffer->bindTarget(pScreenshotTexture);
+		cmdBuffer->uploadConstants<BlitPushData_t>(frameInfo);
+
+
+		cmdBuffer->dispatch(div_roundup(currentOutputWidth, pixelsPerGroup), div_roundup(currentOutputHeight, pixelsPerGroup));
+	}
+
+	if (pP010Out) {
+		cmdBuffer->bindPipeline(g_device.pipeline(SHADER_TYPE_RGB_TO_P010, 1, 0, 0, 0, EOTF_Count));
+		cmdBuffer->bindTexture(0, directPQ ? frameInfo->layers.get(0).tex : pScreenshotTexture);
+		cmdBuffer->setTextureSrgb(0, false);
+		cmdBuffer->setSamplerNearest(0, true);
+		cmdBuffer->setSamplerUnnormalized(0, false);
+		cmdBuffer->bindTarget(pP010Out);
+		cmdBuffer->dispatch(div_roundup(currentOutputWidth / 2, 8u), div_roundup(currentOutputHeight / 2, 8u));
+	}
 
 	if ( pYUVOutTexture != nullptr )
 	{

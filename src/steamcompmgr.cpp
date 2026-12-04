@@ -2880,9 +2880,10 @@ static void paint_pipewire()
 	if ( !s_pPipewireBuffer || !s_pPipewireBuffer->texture )
 		return;
 
+	const bool hdrCapture = s_pPipewireBuffer->video_info.format == SPA_VIDEO_FORMAT_P010_10LE;
 	struct FrameInfo_t frameInfo = {};
 	frameInfo.applyOutputColorMgmt = true;
-	frameInfo.outputEncodingEOTF   = EOTF_Gamma22;
+	frameInfo.outputEncodingEOTF   = hdrCapture ? EOTF_PQ : EOTF_Gamma22;
 	frameInfo.allowVRR             = false;
 	frameInfo.bFadingOut           = false;
 
@@ -2895,11 +2896,11 @@ static void paint_pipewire()
 	frameInfo.eUpscaleScaler = upscaleSettings.eScaler;
 	frameInfo.nUpscaleSharpness = upscaleSettings.nSharpness;
 
-	// Apply screenshot-style color management.
+	auto& captureLuts = hdrCapture ? g_ScreenshotColorMgmtLutsHDR : g_ScreenshotColorMgmtLuts;
 	for ( uint32_t nInputEOTF = 0; nInputEOTF < EOTF_Count; nInputEOTF++ )
 	{
-		frameInfo.lut3D[nInputEOTF]     = g_ScreenshotColorMgmtLuts[nInputEOTF].vk_lut3d;
-		frameInfo.shaperLut[nInputEOTF] = g_ScreenshotColorMgmtLuts[nInputEOTF].vk_lut1d;
+		frameInfo.lut3D[nInputEOTF]     = captureLuts[nInputEOTF].vk_lut3d;
+		frameInfo.shaperLut[nInputEOTF] = captureLuts[nInputEOTF].vk_lut1d;
 	}
 
 	const uint64_t ulFocusAppId = s_pPipewireBuffer->gamescope_info.focus_appid;
@@ -2982,9 +2983,15 @@ static void paint_pipewire()
 	currentOutputWidth = uWidth;
 	currentOutputHeight = uHeight;
 
+
 	// Paint the windows we have onto the Pipewire stream.
 	steamcompmgr_win_t *fit = pFocus->overrideWindow;
 	paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &frameInfo, nullptr, 0, 1.0f, fit );
+
+	// The 10-bit export always carries the picture: SDR layers are mapped into
+	// PQ by the HDR screenshot LUT. The consumer learns which kind the game is.
+	s_pPipewireBuffer->source_hdr = hdrCapture && frameInfo.layers.count() &&
+	    ColorspaceIsHDR(frameInfo.layers.get(0).colorspace);
 
 	// Leave room for the overlay painted below.
 	const int nReservedLayers = ( !ulFocusAppId && pFocus->overlayWindow && pFocus->overlayWindow->opacity ) ? 1 : 0;
@@ -3021,7 +3028,7 @@ static void paint_pipewire()
 	gamescope::Rc<CVulkanTexture> pYUVTexture = s_pPipewireBuffer->texture->isYcbcr() ? s_pPipewireBuffer->texture : nullptr;
 
 
-	std::optional<uint64_t> oPipewireSequence = vulkan_screenshot( &frameInfo, pRGBTexture, pYUVTexture );
+	std::optional<uint64_t> oPipewireSequence = vulkan_screenshot( &frameInfo, pRGBTexture, pYUVTexture, s_pPipewireBuffer->p010 );
 	// If we ever want the fat compositing path, use this.
 	//std::optional<uint64_t> oPipewireSequence = vulkan_composite( &frameInfo, s_pPipewireBuffer->texture, false, pRGBTexture, false );
 
