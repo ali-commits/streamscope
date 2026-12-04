@@ -70,7 +70,10 @@ public:
 	int y() const;
 	uint64_t captureImageSerial() const { return m_ulImageSerial; }
 
-	void paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, FrameInfo_t *frameInfo);
+	// With pExportX, computes the hotspot's picture position and adds no layer.
+	// Returns whether a cursor would be drawn.
+	bool paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, FrameInfo_t *frameInfo,
+		float *pExportX = nullptr, float *pExportY = nullptr);
 	void setDirty();
 
 	// Will take ownership of data.
@@ -102,6 +105,13 @@ public:
 	void checkSuspension();
 
 	bool IsConstrained() const { return m_bConstrained; }
+
+	// AGS: the current image for a receiver that draws the cursor (empty when too large).
+	const std::vector<uint32_t> &agsPixels() const { return m_agsPixels; }
+	int agsWidth() const { return m_agsWidth; }
+	int agsHeight() const { return m_agsHeight; }
+	int hotspotX() const { return m_hotspotX; }
+	int hotspotY() const { return m_hotspotY; }
 private:
 
 	bool getTexture();
@@ -116,6 +126,8 @@ private:
 	bool m_dirty;
 	uint64_t m_ulLastConnectorId = 0;
 	uint64_t m_ulImageSerial = 0;
+	std::vector<uint32_t> m_agsPixels;
+	int m_agsWidth = 0, m_agsHeight = 0;
 	bool m_imageEmpty;
 
 	xwayland_ctx_t *m_ctx;

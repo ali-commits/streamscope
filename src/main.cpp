@@ -24,6 +24,7 @@
 #include <climits>
 
 #include "main.hpp"
+#include "ags_cursor.hpp"
 #include "steamcompmgr.hpp"
 #include "rendervulkan.hpp"
 #include "wlserver.hpp"
@@ -726,6 +727,8 @@ int main(int argc, char **argv)
 	ags_ready::init();
 	g_argc = argc;
 	g_argv = argv;
+
+	ags_cursor::Init();
 
 	// Force disable this horrible broken layer.
 	setenv("DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1", "1", 1);

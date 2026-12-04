@@ -1,0 +1,34 @@
+#pragma once
+
+#include <cstdint>
+
+// AGS: the cursor apart from the picture.
+// The host passes AGS_CURSOR_FD, a SOCK_SEQPACKET socket, and sets the root property
+// AGS_CURSOR_APART to 1 while its receiver draws the cursor. Streamscope then leaves the
+// cursor out of the PipeWire picture and writes one record per change on the socket:
+// the image when it changes and the position when it moves. Writes never block; a full
+// socket drops the record and the next vblank sends the current state again.
+namespace ags_cursor
+{
+	// Larger images stay in the picture; a record must fit one socket buffer.
+	constexpr int k_nMaxSide = 128;
+
+	struct State
+	{
+		uint64_t ulSerial = 0;
+		bool bVisible = false;
+		// Hotspot position in picture pixels.
+		int32_t nX = 0, nY = 0;
+		uint32_t uOutputWidth = 0, uOutputHeight = 0;
+		// Image, premultiplied ARGB32, only read when visible and its serial was not sent.
+		int nWidth = 0, nHeight = 0, nHotX = 0, nHotY = 0;
+		const uint32_t *pPixels = nullptr;
+	};
+
+	// Takes AGS_CURSOR_FD out of the environment before any child starts.
+	void Init();
+	bool Available();
+	void SetRequested( bool bRequested );
+	bool Requested();
+	void Publish( const State &state, uint64_t ulNowNs );
+}
