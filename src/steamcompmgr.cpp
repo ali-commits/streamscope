@@ -3110,7 +3110,7 @@ static bool paint_pipewire(bool fromReady = false)
 
 
 	const uint64_t ulCaptureStartedNs = get_time_in_nanos();
-	std::optional<uint64_t> oPipewireSequence = vulkan_screenshot( &frameInfo, pRGBTexture, pYUVTexture, s_pPipewireBuffer->p010 );
+	std::optional<uint64_t> oPipewireSequence = vulkan_screenshot( &frameInfo, pRGBTexture, pYUVTexture, s_pPipewireBuffer->p010, true );
 	// If we ever want the fat compositing path, use this.
 	//std::optional<uint64_t> oPipewireSequence = vulkan_composite( &frameInfo, s_pPipewireBuffer->texture, false, pRGBTexture, false );
 
