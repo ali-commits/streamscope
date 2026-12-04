@@ -30,6 +30,7 @@
  */
 
 #include "ags_ready.hpp"
+#include "ags_output_mode.hpp"
 #include "backend.h"
 #include "gamescope_shared.h"
 #include "xwayland_ctx.hpp"
@@ -7417,31 +7418,40 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 			}
 		}
 	}
-	// AGS: live output mode for the headless backend. Values: output width, output height,
-	// refresh in Hz, game width, game height. Zero keeps the current value.
+	// AGS: output width, output height, Hz, game width, game height, HDR and sequence.
+	// The last two cardinals are optional. Zero keeps a mode field.
 	if ( ev->atom == ctx->atoms.agsOutputMode )
 	{
-		std::vector< uint32_t > mode;
-		if ( get_prop( ctx, ctx->root, ctx->atoms.agsOutputMode, mode ) && mode.size() == 5
-			&& mode[0] <= 8192 && mode[1] <= 8192 && mode[2] <= 240 && mode[3] <= 8192 && mode[4] <= 8192 )
+		std::vector< uint32_t > values;
+		if ( get_prop( ctx, ctx->root, ctx->atoms.agsOutputMode, values ) )
 		{
-			if ( mode[0] >= 2 && mode[1] >= 2 )
+			const char *hdr = getenv( "AGS_CAPTURE_HDR10" );
+			const ags_output::Mode current{
+				g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh, g_nNestedWidth, g_nNestedHeight,
+				hdr && strcmp( hdr, "1" ) == 0 ? 2u : 1u,
+			};
+			const auto [mode, reason] = ags_output::parse( values, current );
+			if ( !reason && ( values.size() == 5 || mode != current ||
+			                  ( values[2] != 0 && g_nNestedRefresh != mode.refresh_mhz ) ) )
 			{
-				g_nOutputWidth = mode[0] & ~1u;
-				g_nOutputHeight = mode[1] & ~1u;
+				g_nOutputWidth = mode.width;
+				g_nOutputHeight = mode.height;
+				if ( values[2] != 0 )
+					g_nNestedRefresh = g_nOutputRefresh = mode.refresh_mhz;
+				g_nNestedWidth = mode.game_width;
+				g_nNestedHeight = mode.game_height;
+				wlserver_lock();
+				wlserver_set_xwayland_server_mode( 0, g_nNestedWidth, g_nNestedHeight, g_nOutputRefresh );
+				wlserver_unlock();
+				xwm_log.infof( "AGS_OUTPUT_MODE output %dx%d refresh %d mHz game %dx%d", g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh, g_nNestedWidth, g_nNestedHeight );
+				hasRepaint = true;
 			}
-			if ( mode[2] >= 1 )
-				g_nNestedRefresh = g_nOutputRefresh = gamescope::ConvertHztomHz( (int)mode[2] );
-			if ( mode[3] >= 2 && mode[4] >= 2 )
+			if ( values.size() == 7 )
 			{
-				g_nNestedWidth = mode[3] & ~1u;
-				g_nNestedHeight = mode[4] & ~1u;
+				ags_ready::emit( "output-mode seq=%u width=%u height=%u refresh=%d hdr=%u result=%s%s\n",
+				                 values[6], mode.width, mode.height, gamescope::ConvertmHzToHz( mode.refresh_mhz ),
+				                 mode.hdr, reason ? "refused:" : "applied", reason ? reason : "" );
 			}
-			wlserver_lock();
-			wlserver_set_xwayland_server_mode( 0, g_nNestedWidth, g_nNestedHeight, g_nOutputRefresh );
-			wlserver_unlock();
-			xwm_log.infof( "AGS_OUTPUT_MODE output %dx%d refresh %d mHz game %dx%d", g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh, g_nNestedWidth, g_nNestedHeight );
-			hasRepaint = true;
 		}
 	}
 	if ( ev->atom == ctx->atoms.gamescopeFPSLimit )
