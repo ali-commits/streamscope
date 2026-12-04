@@ -42,6 +42,10 @@ static uint32_t s_nCaptureHeight;
 static uint32_t s_nOutputWidth;
 static uint32_t s_nOutputHeight;
 
+static bool chroma_plane(uint32_t format) {
+	return format == SPA_VIDEO_FORMAT_NV12 || format == SPA_VIDEO_FORMAT_P010_10LE;
+}
+
 static void destroy_buffer(struct pipewire_buffer *buffer) {
 	assert(buffer->buffer == nullptr);
 
@@ -49,7 +53,7 @@ static void destroy_buffer(struct pipewire_buffer *buffer) {
 	case SPA_DATA_MemFd:
 	{
 		off_t size = buffer->shm.stride * buffer->video_info.size.height;
-		if (buffer->video_info.format == SPA_VIDEO_FORMAT_NV12) {
+		if (chroma_plane(buffer->video_info.format)) {
 			size += buffer->shm.stride * ((buffer->video_info.size.height + 1) / 2);
 		}
 		munmap(buffer->shm.data, size);
@@ -102,6 +106,15 @@ static void calculate_capture_size()
 	s_nCaptureHeight = SPA_ROUND_UP_N(s_nCaptureHeight, kCaptureAlign);
 }
 
+static void add_hdr10_color(struct spa_pod_builder *builder, spa_video_format format) {
+    if (format != SPA_VIDEO_FORMAT_P010_10LE) return;
+    spa_pod_builder_add(builder,
+        SPA_FORMAT_VIDEO_colorRange, SPA_POD_Id(SPA_VIDEO_COLOR_RANGE_16_235),
+        SPA_FORMAT_VIDEO_colorMatrix, SPA_POD_Id(SPA_VIDEO_COLOR_MATRIX_BT2020),
+        SPA_FORMAT_VIDEO_transferFunction, SPA_POD_Id(SPA_VIDEO_TRANSFER_SMPTE2084),
+        SPA_FORMAT_VIDEO_colorPrimaries, SPA_POD_Id(SPA_VIDEO_COLOR_PRIMARIES_BT2020), 0);
+}
+
 static void build_format_params(struct spa_pod_builder *builder, spa_video_format format, std::vector<const struct spa_pod *> &params) {
 	struct spa_rectangle size = SPA_RECTANGLE(s_nCaptureWidth, s_nCaptureHeight);
 	struct spa_rectangle min_requested_size = { 0, 0 };
@@ -120,6 +133,7 @@ static void build_format_params(struct spa_pod_builder *builder, spa_video_forma
 		SPA_FORMAT_VIDEO_requested_size, SPA_POD_CHOICE_RANGE_Rectangle( &min_requested_size, &min_requested_size, &max_requested_size ),
 		SPA_FORMAT_VIDEO_gamescope_focus_appid, SPA_POD_CHOICE_RANGE_Long( 0ll, INT64_MIN, INT64_MAX ),
 		0);
+	add_hdr10_color(builder, format);
 	if (format == SPA_VIDEO_FORMAT_NV12) {
 		spa_pod_builder_add(builder,
 			SPA_FORMAT_VIDEO_colorMatrix, SPA_POD_CHOICE_ENUM_Id(3,
@@ -149,6 +163,7 @@ static void build_format_params(struct spa_pod_builder *builder, spa_video_forma
 		SPA_FORMAT_VIDEO_requested_size, SPA_POD_CHOICE_RANGE_Rectangle( &min_requested_size, &min_requested_size, &max_requested_size ),
 		SPA_FORMAT_VIDEO_gamescope_focus_appid, SPA_POD_CHOICE_RANGE_Long( 0ll, INT64_MIN, INT64_MAX ),
 		0);
+	add_hdr10_color(builder, format);
 	if (format == SPA_VIDEO_FORMAT_NV12) {
 		spa_pod_builder_add(builder,
 			SPA_FORMAT_VIDEO_colorMatrix, SPA_POD_CHOICE_ENUM_Id(3,
@@ -172,6 +187,11 @@ static std::vector<const struct spa_pod *> build_format_params(struct spa_pod_bu
 {
 	std::vector<const struct spa_pod *> params;
 
+	const char *hdr = getenv("AGS_CAPTURE_HDR10");
+	if (hdr && strcmp(hdr, "1") == 0) {
+		build_format_params(builder, SPA_VIDEO_FORMAT_P010_10LE, params);
+		return params;
+	}
 	build_format_params(builder, SPA_VIDEO_FORMAT_BGRx, params);
 	build_format_params(builder, SPA_VIDEO_FORMAT_NV12, params);
 
@@ -199,6 +219,7 @@ static void copy_buffer(struct pipewire_state *state, struct pipewire_buffer *bu
 {
 	gamescope::OwningRc<CVulkanTexture> &tex = buffer->texture;
 	assert(tex != nullptr);
+	auto &output = buffer->p010 ? buffer->p010 : tex;
 
 	struct pw_buffer *pw_buffer = buffer->buffer;
 	struct spa_buffer *spa_buffer = pw_buffer->buffer;
@@ -207,12 +228,13 @@ static void copy_buffer(struct pipewire_state *state, struct pipewire_buffer *bu
 
 	struct spa_meta_header *header = (struct spa_meta_header *) spa_buffer_find_meta_data(spa_buffer, SPA_META_Header, sizeof(*header));
 	if (header != nullptr) {
-		header->flags = needs_reneg ? SPA_META_HEADER_FLAG_CORRUPTED : 0;
-		header->seq = state->seq++;
 		// AGS: completed GPU capture time, never later publication/receive time.
 		const bool snapshot_time = strcmp(ags_pts_origin(), "monotonic-snapshot-request-v1") == 0;
 		const uint64_t capture_time = snapshot_time ? buffer->capture_started_ns : buffer->capture_completed_ns;
 		header->pts = capture_time ? int64_t(capture_time) : -1;
+		header->flags = (needs_reneg ? SPA_META_HEADER_FLAG_CORRUPTED : 0) | (buffer->source_hdr ? AGS_META_HEADER_FLAG_SOURCE_HDR : 0);
+		// GStreamer's pipewiresrc keeps seq (buffer offset) and drops unknown flag bits.
+		header->seq = state->seq++ | (buffer->source_hdr ? AGS_SEQ_SOURCE_HDR : 0);
 		header->dts_offset = 0;
 	}
 
@@ -229,13 +251,13 @@ static void copy_buffer(struct pipewire_state *state, struct pipewire_buffer *bu
 	case SPA_DATA_MemFd:
 		chunk->offset = 0;
 		chunk->size = state->video_info.size.height * buffer->shm.stride;
-		if (state->video_info.format == SPA_VIDEO_FORMAT_NV12) {
+		if (chroma_plane(state->video_info.format)) {
 			chunk->size += ((state->video_info.size.height + 1)/2 * buffer->shm.stride);
 		}
 		chunk->stride = buffer->shm.stride;
 
 		if (!needs_reneg) {
-			uint8_t *pMappedData = tex->mappedData();
+			uint8_t *pMappedData = output->mappedData();
 
 			if (state->video_info.format == SPA_VIDEO_FORMAT_NV12) {
 				for (uint32_t i = 0; i < tex->height(); i++) {
@@ -256,17 +278,17 @@ static void copy_buffer(struct pipewire_state *state, struct pipewire_buffer *bu
 			}
 			else
 			{
-				for (uint32_t i = 0; i < tex->height(); i++) {
+				for (uint32_t i = 0; i < output->height(); i++) {
 					memcpy(
 						&buffer->shm.data[i * buffer->shm.stride],
-						&pMappedData     [i * tex->rowPitch()],
-						std::min<size_t>(buffer->shm.stride, tex->rowPitch()));
+						&pMappedData     [i * output->rowPitch()],
+						std::min<size_t>(buffer->shm.stride, output->rowPitch()));
 				}
 			}
 		}
 		break;
 	case SPA_DATA_DmaBuf:
-		dmabuf = tex->dmabuf();
+		dmabuf = output->dmabuf();
 		assert(dmabuf.n_planes == 1);
 		chunk->offset = dmabuf.offset[0];
 		chunk->stride = dmabuf.stride[0];
@@ -396,6 +418,8 @@ static void stream_handle_param_changed(void *data, uint32_t id, const struct sp
 	int bpp = 4;
 	if (state->video_info.format == SPA_VIDEO_FORMAT_NV12) {
 		bpp = 1;
+	} else if (state->video_info.format == SPA_VIDEO_FORMAT_P010_10LE) {
+		bpp = 2;
 	}
 
 	state->shm_stride = SPA_ROUND_UP_N(state->video_info.size.width * bpp, 4);
@@ -408,7 +432,7 @@ static void stream_handle_param_changed(void *data, uint32_t id, const struct sp
 
 	int buffers = 4;
 	int shm_size = state->shm_stride * state->video_info.size.height;
-	if (state->video_info.format == SPA_VIDEO_FORMAT_NV12) {
+	if (chroma_plane(state->video_info.format)) {
 		shm_size += ((state->video_info.size.height + 1) / 2) * state->shm_stride;
 	}
 	int data_type = state->dmabuf ? (1 << SPA_DATA_DmaBuf) : (1 << SPA_DATA_MemFd);
@@ -479,6 +503,7 @@ uint32_t spa_format_to_drm(uint32_t spa_format)
 {
 	switch (spa_format)
 	{
+		case SPA_VIDEO_FORMAT_P010_10LE: return DRM_FORMAT_ABGR2101010;
 		case SPA_VIDEO_FORMAT_NV12: return DRM_FORMAT_NV12;
 		default:
 		case SPA_VIDEO_FORMAT_BGR: return DRM_FORMAT_XRGB8888;
@@ -534,10 +559,13 @@ static void stream_handle_add_buffer(void *user_data, struct pw_buffer *pw_buffe
 
 	buffer->texture = new CVulkanTexture();
 	CVulkanTexture::createFlags screenshotImageFlags;
-	screenshotImageFlags.bMappable = true;
+	const bool hdr = state->video_info.format == SPA_VIDEO_FORMAT_P010_10LE;
+	// HDR RGB is only a GPU intermediate. Keep it device-local and tiled.
+	screenshotImageFlags.bMappable = !hdr;
+	screenshotImageFlags.bSampled = hdr;
 	screenshotImageFlags.bTransferDst = true;
 	screenshotImageFlags.bStorage = true;
-	if (is_dmabuf || drmFormat == DRM_FORMAT_NV12)
+	if ((is_dmabuf && !hdr) || drmFormat == DRM_FORMAT_NV12)
 	{
 		screenshotImageFlags.bExportable = true;
 		screenshotImageFlags.bLinear = true; // TODO: support multi-planar DMA-BUF export via PipeWire
@@ -550,8 +578,19 @@ static void stream_handle_add_buffer(void *user_data, struct pw_buffer *pw_buffe
 	}
 	buffer->texture->setStreamColorspace(colorspace);
 
+	if (hdr) {
+		// Both P010 planes share one linear pitch and allocation. Each RGBA8
+		// storage texel holds two packed little-endian 16-bit components.
+		buffer->p010 = new CVulkanTexture();
+		CVulkanTexture::createFlags packed;
+		packed.bMappable = packed.bStorage = packed.bLinear = true;
+		packed.bExportable = is_dmabuf;
+		if (!buffer->p010->BInit(s_nCaptureWidth / 2, s_nCaptureHeight * 3 / 2, 1u, DRM_FORMAT_ABGR8888, packed))
+			goto error;
+	}
 	if (is_dmabuf) {
-		const struct wlr_dmabuf_attributes dmabuf = buffer->texture->dmabuf();
+		const auto &output = hdr ? buffer->p010 : buffer->texture;
+		const struct wlr_dmabuf_attributes dmabuf = output->dmabuf();
 		if (dmabuf.n_planes != 1)
 		{
 			pwr_log.errorf("dmabuf.n_planes != 1");
@@ -580,7 +619,7 @@ static void stream_handle_add_buffer(void *user_data, struct pw_buffer *pw_buffe
 		}
 
 		off_t size = state->shm_stride * state->video_info.size.height;
-		if (state->video_info.format == SPA_VIDEO_FORMAT_NV12) {
+		if (chroma_plane(state->video_info.format)) {
 			size += state->shm_stride * ((state->video_info.size.height + 1) / 2);
 		}
 		if (ftruncate(fd, size) != 0) {

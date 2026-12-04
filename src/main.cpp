@@ -714,6 +714,10 @@ extern char **environ;
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--ags-probe-hdr10") == 0) {
+        puts("ags-pipewire-p010-pq-v1");
+        return 0;
+    }
 	g_argc = argc;
 	g_argv = argv;
 
