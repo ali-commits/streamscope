@@ -29,6 +29,7 @@
  *   says above. Not that I can really do anything about it
  */
 
+#include "ags_ready.hpp"
 #include "backend.h"
 #include "gamescope_shared.h"
 #include "xwayland_ctx.hpp"
@@ -2760,7 +2761,7 @@ paint_window_commit( const gamescope::Rc<commit_t> &lastCommit, steamcompmgr_win
 	return layer;
 }
 
-static void
+static bool
 paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *scaleW, struct FrameInfo_t *frameInfo,
 			  MouseCursor *cursor, PaintWindowFlags flags = 0, float flOpacityScale = 1.0f, steamcompmgr_win_t *fit = nullptr )
 {
@@ -2777,7 +2778,7 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 			if ( pFocus->HeldCommits[ HELD_COMMIT_BASE ] != nullptr )
 			{
 				paint_cached_base_layer( pFocus->HeldCommits[ HELD_COMMIT_BASE ], pFocus->CachedPlanes[ HELD_COMMIT_BASE ], frameInfo, flOpacityScale, true );
-				return;
+				return false;
 			}
 		}
 		else
@@ -2815,6 +2816,7 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 		pFocus->uBasePlaneAppID = lastCommit->appID;
 		pFocus->bBasePlaneIsFifo = lastCommit->IsPerfOverlayFIFO();
 	}
+	return layer && layer->opacity > 0;
 }
 
 bool g_bFirstFrame = true;
@@ -3274,6 +3276,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 
 	// If the window we'd paint as the base layer is the streaming client,
 	// find the video underlay and put it up first in the scenegraph
+	bool agsGameFrame = false;
 	if ( cv_paint_primary_plane )
 	{
 		if ( w )
@@ -3303,7 +3306,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 				uint32_t flags = 0;
 				if ( !bHasVideoUnderlay )
 					flags |= PaintWindowFlag::BasePlane;
-				paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, flags);
+				agsGameFrame = paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, flags) && w->opacity;
 				if ( pFocus == GetCurrentMouseFocus() )
 					update_touch_scaling( &frameInfo );
 				
@@ -3321,7 +3324,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 						: ((currentTime - pFocus->uFadeOutStartTime) / (float)g_FadeOutDuration);
 			
 					paint_cached_base_layer(pFocus->HeldCommits[HELD_COMMIT_FADE], pFocus->CachedPlanes[HELD_COMMIT_FADE], &frameInfo, 1.0f - opacityScale, false);
-					paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, PaintWindowFlag::BasePlane | PaintWindowFlag::FadeTarget | PaintWindowFlag::DrawBorders, opacityScale, fit);
+					agsGameFrame = paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, PaintWindowFlag::BasePlane | PaintWindowFlag::FadeTarget | PaintWindowFlag::DrawBorders, opacityScale, fit);
 				}
 				else
 				{
@@ -3335,7 +3338,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 						}
 					}
 					// Just draw focused window as normal, be it Steam or the game
-					paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, PaintWindowFlag::BasePlane | PaintWindowFlag::DrawBorders, 1.0f, fit);
+					agsGameFrame = paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, PaintWindowFlag::BasePlane | PaintWindowFlag::DrawBorders, 1.0f, fit);
 
 					bool needsScaling = frameInfo.layers.get( 0 ).scale.x < 0.999f && frameInfo.layers.get( 0 ).scale.y < 0.999f;
 					GamescopeUpscaleFilter eLayer0Filter = ResolveUpscaleFilter( frameInfo.eUpscaleFilter, frameInfo.layers.get( 0 ).colorspace, frameInfo.layers.get( 0 ).isYcbcr() );
@@ -3610,6 +3613,14 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 	if ( pConnector && pConnector->Present( &frameInfo, async ) != 0 )
 	{
 		return;
+	}
+
+	if ( ags_ready::fd >= 0 && pConnector && agsGameFrame && !w->ags_first_frame &&
+	     !w->IsAnyOverlay() && (w->type != steamcompmgr_win_type_t::XWAYLAND ||
+	                          w->xwayland().a.map_state == IsViewable) )
+	{
+		w->ags_first_frame = true;
+		ags_ready::first_frame(w->seq, get_time_in_nanos());
 	}
 
 	// A torn frame can be replaced before the next vblank pass reports it.
@@ -6010,6 +6021,12 @@ map_win(xwayland_ctx_t* ctx, Window id, unsigned long sequence)
 	MakeFocusDirty();
 
 	set_wm_state( ctx, w->xwayland().id, ICCCM_NORMAL_STATE );
+	if ( w->xwayland().a.c_class == InputOutput && !w->xwayland().a.override_redirect &&
+	     !w->IsAnyOverlay() && !w->isSysTrayIcon && !win_is_useless( w ) )
+	{
+		w->ags_first_frame = false;
+		ags_ready::mapped(w->seq, w->pid, w->appID);
+	}
 }
 
 static void
@@ -10875,6 +10892,18 @@ steamcompmgr_main(int argc, char **argv)
 			DumpFocusInfo();
 
 		ApplyPendingUpscaleSettings();
+
+		if ( ags_ready::fd >= 0 )
+		{
+			static uint64_t lastFocus = 0;
+			const auto *focus = GetCurrentFocus();
+			uint64_t window = focus && focus->focusWindow ? focus->focusWindow->seq : 0;
+			if ( window != lastFocus )
+			{
+				lastFocus = window;
+				ags_ready::focus(window);
+			}
+		}
 
 		g_bSteamIsActiveWindow = GetCurrentFocus() && window_is_steam( GetCurrentFocus()->focusWindow );
 

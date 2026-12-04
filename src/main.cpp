@@ -1,3 +1,4 @@
+#include "ags_ready.hpp"
 #include "Script/Script.h"
 
 #include <X11/Xlib.h>
@@ -718,6 +719,11 @@ int main(int argc, char **argv)
         puts("ags-pipewire-p010-pq-v1");
         return 0;
     }
+	if (argc == 2 && strcmp(argv[1], "--ags-probe-ready-events") == 0) {
+		puts("ags-ready-events-v1");
+		return 0;
+	}
+	ags_ready::init();
 	g_argc = argc;
 	g_argv = argv;
 

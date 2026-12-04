@@ -114,6 +114,7 @@ struct steamcompmgr_win_t {
 	unsigned int	opacity = 0xffffffff;
 
 	uint64_t seq = 0;
+	bool ags_first_frame = false;
 
 	std::shared_ptr<std::string> title;
 	bool utf8_title = false;
