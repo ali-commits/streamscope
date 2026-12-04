@@ -81,6 +81,8 @@ struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable,
 	uint64_t predicted_present_time = 0;
 	uint64_t earliest_present_time = 0;
 	uint64_t present_time = 0;
+	// AGS: CLOCK_MONOTONIC when the client committed (presented) this buffer.
+	uint64_t arrival_time = 0;
 
 	std::mutex m_WaitableCommitStateMutex;
 	int m_nCommitFence = -1;
