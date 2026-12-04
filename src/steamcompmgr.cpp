@@ -2982,9 +2982,19 @@ static void paint_pipewire()
 	currentOutputWidth = uWidth;
 	currentOutputHeight = uHeight;
 
+	// AGS diagnostic: the exact last-done main-layer commit used by paint_window.
+	// present_time is set by commit_t::Signal on fence-ready, not physical display.
+	gamescope::Rc<commit_t> agsContentCommit;
+	if (pFocus->focusWindow) get_window_last_done_commit(pFocus->focusWindow, agsContentCommit);
+	s_pPipewireBuffer->content_commit_id = agsContentCommit ? agsContentCommit->commitID : 0;
+	s_pPipewireBuffer->content_ready_ns = agsContentCommit ? agsContentCommit->present_time : 0;
+	s_pPipewireBuffer->content_latched_ns = agsContentCommit ? agsContentCommit->latch_time : 0;
+	s_pPipewireBuffer->content_desired_present_ns = agsContentCommit ? agsContentCommit->present_timing.target : 0;
+
 	// Paint the windows we have onto the Pipewire stream.
 	steamcompmgr_win_t *fit = pFocus->overrideWindow;
 	paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &frameInfo, nullptr, 0, 1.0f, fit );
+
 
 	// Leave room for the overlay painted below.
 	const int nReservedLayers = ( !ulFocusAppId && pFocus->overlayWindow && pFocus->overlayWindow->opacity ) ? 1 : 0;
@@ -3022,6 +3032,7 @@ static void paint_pipewire()
 
 
 	std::optional<uint64_t> oPipewireSequence = vulkan_screenshot( &frameInfo, pRGBTexture, pYUVTexture );
+	const uint64_t ulCaptureStartedNs = get_time_in_nanos();
 	// If we ever want the fat compositing path, use this.
 	//std::optional<uint64_t> oPipewireSequence = vulkan_composite( &frameInfo, s_pPipewireBuffer->texture, false, pRGBTexture, false );
 
@@ -3033,6 +3044,8 @@ static void paint_pipewire()
 	if ( oPipewireSequence )
 	{
 		vulkan_wait( *oPipewireSequence, true );
+		s_pPipewireBuffer->capture_started_ns = ulCaptureStartedNs;
+		s_pPipewireBuffer->capture_completed_ns = get_time_in_nanos();
 
 		push_pipewire_buffer( s_pPipewireBuffer );
 		s_pPipewireBuffer = nullptr;

@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <time.h>
+#include <string.h>
 
 #include <atomic>
 #include <thread>
@@ -17,6 +19,12 @@
 #include <spa/debug/format.h>
 
 static LogScope pwr_log("pipewire");
+static const char *ags_pts_origin() {
+    const char *mode = getenv("AGS_CAPTURE_TIMESTAMP_MODE");
+    return mode && strcmp(mode, "start") == 0
+        ? "monotonic-snapshot-request-v1" : "monotonic-capture-complete-v1";
+}
+
 
 static struct pipewire_state pipewire_state = { .stream_node_id = SPA_ID_INVALID };
 static int nudgePipe[2] = { -1, -1 };
@@ -199,9 +207,12 @@ static void copy_buffer(struct pipewire_state *state, struct pipewire_buffer *bu
 
 	struct spa_meta_header *header = (struct spa_meta_header *) spa_buffer_find_meta_data(spa_buffer, SPA_META_Header, sizeof(*header));
 	if (header != nullptr) {
-		header->pts = -1;
 		header->flags = needs_reneg ? SPA_META_HEADER_FLAG_CORRUPTED : 0;
 		header->seq = state->seq++;
+		// AGS: completed GPU capture time, never later publication/receive time.
+		const bool snapshot_time = strcmp(ags_pts_origin(), "monotonic-snapshot-request-v1") == 0;
+		const uint64_t capture_time = snapshot_time ? buffer->capture_started_ns : buffer->capture_completed_ns;
+		header->pts = capture_time ? int64_t(capture_time) : -1;
 		header->dts_offset = 0;
 	}
 
@@ -306,6 +317,22 @@ static void dispatch_nudge(struct pipewire_state *state, int fd)
 
 		if (buffer->buffer != nullptr) {
 			copy_buffer(state, buffer);
+
+			// Optional diagnostic file is owner-selected and disabled in normal runs.
+			if (const char *trace_path = getenv("AGS_CAPTURE_TIMING_FILE")) {
+				struct timespec published, raw;
+				clock_gettime(CLOCK_MONOTONIC, &published);
+				clock_gettime(CLOCK_MONOTONIC_RAW, &raw);
+				if (FILE *trace = fopen(trace_path, "a")) {
+					fprintf(trace, "{\"commit_id\":%llu,\"content_ready_ns\":%llu,\"content_latched_ns\":%llu,\"desired_present_ns\":%llu,\"capture_started_ns\":%llu,\"capture_completed_ns\":%llu,\"publish_ns\":%llu,\"raw_ns\":%llu}\n",
+                        (unsigned long long)buffer->content_commit_id, (unsigned long long)buffer->content_ready_ns,
+                        (unsigned long long)buffer->content_latched_ns, (unsigned long long)buffer->content_desired_present_ns,
+						(unsigned long long)buffer->capture_started_ns, (unsigned long long)buffer->capture_completed_ns,
+						(unsigned long long)(uint64_t(published.tv_sec) * 1000000000ULL + published.tv_nsec),
+						(unsigned long long)(uint64_t(raw.tv_sec) * 1000000000ULL + raw.tv_nsec));
+					fclose(trace);
+				}
+			}
 
 			int ret = pw_stream_queue_buffer(state->stream, buffer->buffer);
 			if (ret < 0) {
@@ -700,6 +727,7 @@ bool init_pipewire(void)
 	state->stream = pw_stream_new(state->core, "gamescope",
 		pw_properties_new(
 			PW_KEY_MEDIA_CLASS, "Video/Source",
+			"ags.capture.pts-origin", ags_pts_origin(),
 			nullptr));
 	if (!state->stream) {
 		pwr_log.errorf("pw_stream_new failed");
@@ -741,6 +769,7 @@ bool init_pipewire(void)
 		return false;
 	}
 
+	pwr_log.infof("AGS_CAPTURE_PTS_ORIGIN=%s", ags_pts_origin());
 	pwr_log.infof("stream available on node ID: %u", state->stream_node_id);
 
 	std::thread thread(run_pipewire, state);
