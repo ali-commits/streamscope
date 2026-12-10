@@ -1118,3 +1118,15 @@ TEST_CASE("Child geometry decides whether a child window may flip", "[present_ti
   CHECK_FALSE(childGeometryAllowsFlip(child(0, 0, 2560, 1080), {2412, 1080}, root));
   CHECK_FALSE(childGeometryAllowsFlip(child(0, 0, 1920, 1440), {2412, 1080}, root));
 }
+
+TEST_CASE("A relaxed child flips only as the toplevel's direct, lone viewable child", "[present_timing_layer]") {
+  using xcb::aloneInToplevel;
+  const xcb_window_t toplevel = 0x100, intermediate = 0x200;
+  CHECK(aloneInToplevel(toplevel, toplevel, {}));
+  // Unmapped siblings and 1x1 dummy windows do not count.
+  CHECK(aloneInToplevel(toplevel, toplevel, {{false, 1920, 880}, {true, 1, 1}}));
+  // A viewable sibling with content.
+  CHECK_FALSE(aloneInToplevel(toplevel, toplevel, {{true, 1920, 880}}));
+  // Under an intermediate window its geometry is not relative to the toplevel.
+  CHECK_FALSE(aloneInToplevel(intermediate, toplevel, {}));
+}

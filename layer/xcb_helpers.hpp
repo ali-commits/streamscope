@@ -4,6 +4,7 @@
 #include <xcb/composite.h>
 #include <cstdio>
 #include <optional>
+#include <vector>
 
 namespace xcb {
 
@@ -176,32 +177,56 @@ namespace xcb {
     }
   }
 
-  // AGS: whether [window] and its ancestors below [toplevel] are the only viewable
-  // children larger than 1x1 at each level of the tree. Any query failure says no.
-  static bool isOnlyViewableChild(xcb_connection_t* connection, xcb_window_t window, xcb_window_t toplevel) {
-    while (window != toplevel) {
-      auto parent = Reply<xcb_query_tree_reply_t>{ xcb_query_tree_reply(connection, xcb_query_tree(connection, window), nullptr) };
-      if (!parent || parent->parent == XCB_NONE)
+  struct SiblingInfo {
+    bool viewable;
+    uint16_t width, height;
+  };
+
+  // AGS: a child may flip at its own size inside a root-sized toplevel only as a direct
+  // child (its geometry is then relative to the toplevel) with no viewable sibling larger
+  // than 1x1 (GDI or launcher content would vanish under the bypassed picture).
+  static bool aloneInToplevel(xcb_window_t parent, xcb_window_t toplevel, const std::vector<SiblingInfo>& siblings) {
+    if (parent != toplevel)
+      return false;
+    for (const auto& sibling : siblings) {
+      if (sibling.viewable && (sibling.width > 1 || sibling.height > 1))
         return false;
-      auto tree = Reply<xcb_query_tree_reply_t>{ xcb_query_tree_reply(connection, xcb_query_tree(connection, parent->parent), nullptr) };
-      if (!tree)
-        return false;
-      xcb_window_t* children = xcb_query_tree_children(tree.get());
-      for (int i = 0; i < xcb_query_tree_children_length(tree.get()); i++) {
-        if (children[i] == window)
-          continue;
-        auto attrs = Reply<xcb_get_window_attributes_reply_t>{ xcb_get_window_attributes_reply(connection, xcb_get_window_attributes(connection, children[i]), nullptr) };
-        if (!attrs)
-          return false;
-        if (attrs->map_state != XCB_MAP_STATE_VIEWABLE)
-          continue;
-        auto geom = Reply<xcb_get_geometry_reply_t>{ xcb_get_geometry_reply(connection, xcb_get_geometry(connection, children[i]), nullptr) };
-        if (!geom || geom->width > 1 || geom->height > 1)
-          return false;
-      }
-      window = parent->parent;
     }
     return true;
+  }
+
+  // AGS: aloneInToplevel from the server, in two pipelined round trips (one with no
+  // siblings). Any query failure says no.
+  static bool isOnlyViewableDirectChild(xcb_connection_t* connection, xcb_window_t window, xcb_window_t toplevel) {
+    auto ownCookie = xcb_query_tree(connection, window);
+    auto toplevelCookie = xcb_query_tree(connection, toplevel);
+    auto own = Reply<xcb_query_tree_reply_t>{ xcb_query_tree_reply(connection, ownCookie, nullptr) };
+    auto tree = Reply<xcb_query_tree_reply_t>{ xcb_query_tree_reply(connection, toplevelCookie, nullptr) };
+    if (!own || !tree || own->parent != toplevel)
+      return false;
+
+    std::vector<xcb_get_window_attributes_cookie_t> attrCookies;
+    std::vector<xcb_get_geometry_cookie_t> geomCookies;
+    xcb_window_t* children = xcb_query_tree_children(tree.get());
+    for (int i = 0; i < xcb_query_tree_children_length(tree.get()); i++) {
+      if (children[i] == window)
+        continue;
+      attrCookies.push_back(xcb_get_window_attributes(connection, children[i]));
+      geomCookies.push_back(xcb_get_geometry(connection, children[i]));
+    }
+    // Collect every reply, even after a failure, so none is left queued.
+    bool ok = true;
+    std::vector<SiblingInfo> siblings;
+    for (size_t i = 0; i < attrCookies.size(); i++) {
+      auto attrs = Reply<xcb_get_window_attributes_reply_t>{ xcb_get_window_attributes_reply(connection, attrCookies[i], nullptr) };
+      auto geom = Reply<xcb_get_geometry_reply_t>{ xcb_get_geometry_reply(connection, geomCookies[i], nullptr) };
+      if (!attrs || !geom) {
+        ok = false;
+        continue;
+      }
+      siblings.push_back({ attrs->map_state == XCB_MAP_STATE_VIEWABLE, geom->width, geom->height });
+    }
+    return ok && aloneInToplevel(own->parent, toplevel, siblings);
   }
 
   static std::optional<VkRect2D> getWindowRect(xcb_connection_t* connection, xcb_window_t window) {

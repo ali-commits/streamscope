@@ -720,13 +720,15 @@ namespace GamescopeWSILayer {
       if (*toplevelWindow != window &&
           (toplevelRect->extent.width > 1 || toplevelRect->extent.height > 1)) {
         bool allowed = childGeometryAllowsFlip(*rect, toplevelRect->extent, std::nullopt);
-        if (!allowed) {
-          // AGS: read the root live (output modes resize it) and only when the old rule fails.
-          // The relaxed case also needs the child alone in the toplevel: a sibling (GDI or
-          // launcher content) would vanish under the bypassed picture.
-          auto rootRect = xcb::getWindowRect(connection, xcb_setup_roots_iterator(xcb_get_setup(connection)).data->root);
-          allowed = rootRect && childGeometryAllowsFlip(*rect, toplevelRect->extent, rootRect->extent) &&
-            xcb::isOnlyViewableChild(connection, window, *toplevelWindow);
+        // AGS: the relaxed rule needs the toplevel at the root's size. Ask the server only
+        // when the old rule fails and the geometry could pass (the toplevel taken as root),
+        // reading the root live (output modes resize it) alongside the tree queries.
+        if (!allowed && childGeometryAllowsFlip(*rect, toplevelRect->extent, toplevelRect->extent)) {
+          auto rootCookie = xcb_get_geometry(connection, xcb_setup_roots_iterator(xcb_get_setup(connection)).data->root);
+          const bool alone = xcb::isOnlyViewableDirectChild(connection, window, *toplevelWindow);
+          auto root = xcb::Reply<xcb_get_geometry_reply_t>{ xcb_get_geometry_reply(connection, rootCookie, nullptr) };
+          allowed = alone && root &&
+            childGeometryAllowsFlip(*rect, toplevelRect->extent, VkExtent2D{ root->width, root->height });
         }
         if (!allowed) {
   #if GAMESCOPE_WSI_BYPASS_DEBUG
