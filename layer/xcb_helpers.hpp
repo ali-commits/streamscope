@@ -176,6 +176,34 @@ namespace xcb {
     }
   }
 
+  // AGS: whether [window] and its ancestors below [toplevel] are the only viewable
+  // children larger than 1x1 at each level of the tree. Any query failure says no.
+  static bool isOnlyViewableChild(xcb_connection_t* connection, xcb_window_t window, xcb_window_t toplevel) {
+    while (window != toplevel) {
+      auto parent = Reply<xcb_query_tree_reply_t>{ xcb_query_tree_reply(connection, xcb_query_tree(connection, window), nullptr) };
+      if (!parent || parent->parent == XCB_NONE)
+        return false;
+      auto tree = Reply<xcb_query_tree_reply_t>{ xcb_query_tree_reply(connection, xcb_query_tree(connection, parent->parent), nullptr) };
+      if (!tree)
+        return false;
+      xcb_window_t* children = xcb_query_tree_children(tree.get());
+      for (int i = 0; i < xcb_query_tree_children_length(tree.get()); i++) {
+        if (children[i] == window)
+          continue;
+        auto attrs = Reply<xcb_get_window_attributes_reply_t>{ xcb_get_window_attributes_reply(connection, xcb_get_window_attributes(connection, children[i]), nullptr) };
+        if (!attrs)
+          return false;
+        if (attrs->map_state != XCB_MAP_STATE_VIEWABLE)
+          continue;
+        auto geom = Reply<xcb_get_geometry_reply_t>{ xcb_get_geometry_reply(connection, xcb_get_geometry(connection, children[i]), nullptr) };
+        if (!geom || geom->width > 1 || geom->height > 1)
+          return false;
+      }
+      window = parent->parent;
+    }
+    return true;
+  }
+
   static std::optional<VkRect2D> getWindowRect(xcb_connection_t* connection, xcb_window_t window) {
     xcb_get_geometry_cookie_t cookie = xcb_get_geometry(connection, window);
     auto reply = Reply<xcb_get_geometry_reply_t>{ xcb_get_geometry_reply(connection, cookie, nullptr) };

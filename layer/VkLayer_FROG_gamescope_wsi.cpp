@@ -567,6 +567,21 @@ namespace GamescopeWSILayer {
   };
   static vkroots::ObjectMap<VkInstance, GamescopeInstanceData> gamescopeInstances;
 
+  // AGS: whether a child window's geometry lets it flip in place of its toplevel. The old
+  // rule allows a child within 2 px of the toplevel (Halo Infinite's 1280x802). Gamescope
+  // also resizes a fullscreen game's toplevel to the root, and Wine without its fullscreen
+  // hack keeps the Vulkan child at the game's mode at 0,0; that child (no larger than the
+  // root-sized toplevel) may flip too. Without a root extent only the old rule applies.
+  static bool childGeometryAllowsFlip(VkRect2D child, VkExtent2D toplevel, std::optional<VkExtent2D> root) {
+    if (iabs(child.offset.x) > 1 || iabs(child.offset.y) > 1)
+      return false;
+    const int32_t dw = int32_t(toplevel.width)  - int32_t(child.extent.width);
+    const int32_t dh = int32_t(toplevel.height) - int32_t(child.extent.height);
+    if (iabs(dw) <= 2 && iabs(dh) <= 2)
+      return true;
+    return root && toplevel == *root && dw >= 0 && dh >= 0;
+  }
+
   struct GamescopeSurfaceData {
     VkInstance instance;
     wl_display *display;
@@ -704,10 +719,16 @@ namespace GamescopeWSILayer {
       // a 1x1 X window, so it's not a real size to validate against.
       if (*toplevelWindow != window &&
           (toplevelRect->extent.width > 1 || toplevelRect->extent.height > 1)) {
-        if (iabs(rect->offset.x) > 1 ||
-            iabs(rect->offset.y) > 1 ||
-            iabs(int32_t(toplevelRect->extent.width)  - int32_t(rect->extent.width)) > 2 ||
-            iabs(int32_t(toplevelRect->extent.height) - int32_t(rect->extent.height)) > 2) {
+        bool allowed = childGeometryAllowsFlip(*rect, toplevelRect->extent, std::nullopt);
+        if (!allowed) {
+          // AGS: read the root live (output modes resize it) and only when the old rule fails.
+          // The relaxed case also needs the child alone in the toplevel: a sibling (GDI or
+          // launcher content) would vanish under the bypassed picture.
+          auto rootRect = xcb::getWindowRect(connection, xcb_setup_roots_iterator(xcb_get_setup(connection)).data->root);
+          allowed = rootRect && childGeometryAllowsFlip(*rect, toplevelRect->extent, rootRect->extent) &&
+            xcb::isOnlyViewableChild(connection, window, *toplevelWindow);
+        }
+        if (!allowed) {
   #if GAMESCOPE_WSI_BYPASS_DEBUG
           fprintf(stderr, "[Gamescope WSI] Not within 1px margin of error. Offset: %d %d Extent: %u %u vs %u %u\n",
             rect->offset.x, rect->offset.y,
