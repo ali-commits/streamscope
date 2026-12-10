@@ -2401,6 +2401,18 @@ bool MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 	int32_t sourceWidth = window->GetGeometry().nWidth;
 	int32_t sourceHeight = window->GetGeometry().nHeight;
 
+	bool isFocusWindow = (window == m_ctx->focus.focusWindow);
+	// AGS: paint_window sizes and centres the focus window from its committed buffer, which
+	// for a bypassed child (a 1920 game in a 2412 toplevel) is not the X geometry; match it.
+	if ( isFocusWindow )
+	{
+		if ( commit_t *pCommit = get_window_last_done_commit_peek( window ); pCommit && pCommit->vulkanTex )
+		{
+			sourceWidth = pCommit->vulkanTex->width();
+			sourceHeight = pCommit->vulkanTex->height();
+		}
+	}
+
 	if ( fit )
 	{
 		// If we have an override window, try to fit it in as long as it won't make our scale go below 1.0.
@@ -2430,7 +2442,6 @@ bool MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 	// Actual point on scaled screen where the cursor hotspot should be.
 	// Compositing ignores the focused window's X11 origin, so the cursor
 	// must also ignore it to stay consistent with the composited output.
-	bool isFocusWindow = (window == m_ctx->focus.focusWindow);
 	int32_t winOriginX = isFocusWindow ? 0 : window->GetGeometry().nX;
 	int32_t winOriginY = isFocusWindow ? 0 : window->GetGeometry().nY;
 	scaledX = (winX - winOriginX) * currentScaleRatio_x + cursorOffsetX;
