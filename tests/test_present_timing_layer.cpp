@@ -1095,3 +1095,38 @@ TEST_CASE("A timed present round-trips through the gamescope protocol", "[presen
   gamescopeSurfaces.erase(surface);
   wl_surface_destroy(appSurface);
 }
+
+TEST_CASE("Child geometry decides whether a child window may flip", "[present_timing_layer]") {
+  using GamescopeWSILayer::childGeometryAllowsFlip;
+  const VkExtent2D root{2412, 1080};
+  auto child = [](int32_t x, int32_t y, uint32_t w, uint32_t h) { return VkRect2D{{x, y}, {w, h}}; };
+
+  // The old 2 px rule, with or without a root.
+  CHECK(childGeometryAllowsFlip(child(0, 0, 1280, 802), {1280, 800}, std::nullopt));
+  CHECK(childGeometryAllowsFlip(child(1, 1, 1918, 1080), {1920, 1080}, root));
+  CHECK_FALSE(childGeometryAllowsFlip(child(0, 0, 1920, 1080), {2412, 1080}, std::nullopt));
+
+  // A smaller child at 0,0 in a toplevel resized to the root.
+  CHECK(childGeometryAllowsFlip(child(0, 0, 1920, 1080), {2412, 1080}, root));
+  CHECK(childGeometryAllowsFlip(child(1, 0, 1280, 720), {2412, 1080}, root));
+  // The toplevel is not the root size.
+  CHECK_FALSE(childGeometryAllowsFlip(child(0, 0, 1920, 1080), {2400, 1080}, root));
+  // Offset child.
+  CHECK_FALSE(childGeometryAllowsFlip(child(246, 0, 1920, 1080), {2412, 1080}, root));
+  CHECK_FALSE(childGeometryAllowsFlip(child(0, 2, 1920, 1078), {1920, 1080}, root));
+  // Larger child.
+  CHECK_FALSE(childGeometryAllowsFlip(child(0, 0, 2560, 1080), {2412, 1080}, root));
+  CHECK_FALSE(childGeometryAllowsFlip(child(0, 0, 1920, 1440), {2412, 1080}, root));
+}
+
+TEST_CASE("A relaxed child flips only as the toplevel's direct, lone viewable child", "[present_timing_layer]") {
+  using xcb::aloneInToplevel;
+  const xcb_window_t toplevel = 0x100, intermediate = 0x200;
+  CHECK(aloneInToplevel(toplevel, toplevel, {}));
+  // Unmapped siblings and 1x1 dummy windows do not count.
+  CHECK(aloneInToplevel(toplevel, toplevel, {{false, 1920, 880}, {true, 1, 1}}));
+  // A viewable sibling with content.
+  CHECK_FALSE(aloneInToplevel(toplevel, toplevel, {{true, 1920, 880}}));
+  // Under an intermediate window its geometry is not relative to the toplevel.
+  CHECK_FALSE(aloneInToplevel(intermediate, toplevel, {}));
+}
