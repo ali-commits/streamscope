@@ -114,6 +114,51 @@ namespace xcb {
     return reply->type != XCB_NONE;
   }
 
+  // AGS: the managed toplevel of process [pid] that Gamescope should show: Gamescope's focused
+  // window when it is ours, else our largest real (not override-redirect, not 1x1) root child,
+  // viewable ones first. Wine's offscreen client windows sit under a hidden 1x1 parent instead.
+  static std::optional<xcb_window_t> getOwnToplevel(xcb_connection_t* connection, uint32_t pid) {
+    auto pidAtom = getAtom(connection, "_NET_WM_PID");
+    if (!pidAtom)
+      return std::nullopt;
+    auto pidOf = [&](xcb_window_t w) -> std::optional<uint32_t> {
+      auto cookie = xcb_get_property(connection, false, w, *pidAtom, XCB_ATOM_CARDINAL, 0, 1);
+      auto reply = Reply<xcb_get_property_reply_t>{ xcb_get_property_reply(connection, cookie, nullptr) };
+      if (!reply || reply->type != XCB_ATOM_CARDINAL || xcb_get_property_value_length(reply.get()) < 4)
+        return std::nullopt;
+      return *reinterpret_cast<const uint32_t *>(xcb_get_property_value(reply.get()));
+    };
+    xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(connection)).data;
+    if (auto focusAtom = getAtom(connection, "GAMESCOPE_FOCUSED_WINDOW")) {
+      auto cookie = xcb_get_property(connection, false, screen->root, *focusAtom, XCB_ATOM_CARDINAL, 0, 1);
+      auto reply = Reply<xcb_get_property_reply_t>{ xcb_get_property_reply(connection, cookie, nullptr) };
+      if (reply && reply->type == XCB_ATOM_CARDINAL && xcb_get_property_value_length(reply.get()) >= 4) {
+        xcb_window_t focused = *reinterpret_cast<const uint32_t *>(xcb_get_property_value(reply.get()));
+        if (focused && pidOf(focused) == pid)
+          return focused;
+      }
+    }
+    auto tree = Reply<xcb_query_tree_reply_t>{ xcb_query_tree_reply(connection, xcb_query_tree(connection, screen->root), nullptr) };
+    if (!tree)
+      return std::nullopt;
+    std::optional<xcb_window_t> best;
+    uint64_t bestScore = 0;
+    xcb_window_t* children = xcb_query_tree_children(tree.get());
+    for (int i = 0; i < xcb_query_tree_children_length(tree.get()); i++) {
+      xcb_window_t w = children[i];
+      auto attrs = Reply<xcb_get_window_attributes_reply_t>{ xcb_get_window_attributes_reply(connection, xcb_get_window_attributes(connection, w), nullptr) };
+      auto geom = Reply<xcb_get_geometry_reply_t>{ xcb_get_geometry_reply(connection, xcb_get_geometry(connection, w), nullptr) };
+      if (!attrs || !geom || attrs->override_redirect || geom->width <= 1 || geom->height <= 1 || pidOf(w) != pid)
+        continue;
+      uint64_t score = uint64_t(geom->width) * geom->height + (attrs->map_state == XCB_MAP_STATE_VIEWABLE ? (uint64_t(1) << 40) : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        best = w;
+      }
+    }
+    return best;
+  }
+
   static std::optional<xcb_window_t> getToplevelWindow(xcb_connection_t* connection, xcb_window_t window) {
     for (;;) {
       xcb_query_tree_cookie_t cookie = xcb_query_tree(connection, window);

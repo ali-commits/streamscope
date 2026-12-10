@@ -8759,6 +8759,19 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 	bool for_current_surface = !w->override_surface() || w->current_surface() == reslistentry.surf;
 
+	// The WSI layer can show a Wine offscreen child's frames on the game's toplevel. Wine still
+	// commits its own (black) picture to that toplevel at the window's size, which cannot be
+	// merged over a frame of another size and would alternate with the game's frames.
+	if ( !for_current_surface && !bOnlyCurrentSurface )
+	{
+		if ( gamescope::Rc<commit_t> pOverride = NewestOverrideFrame( w ) )
+		{
+			bOnlyCurrentSurface =
+				std::abs( int32_t( reslistentry.buf->width ) - int32_t( pOverride->vulkanTex->width() ) ) > 2 ||
+				std::abs( int32_t( reslistentry.buf->height ) - int32_t( pOverride->vulkanTex->height() ) ) > 2;
+		}
+	}
+
 	if ( !w->override_surface() )
 	{
 		w->overrideBlitImages.clear();

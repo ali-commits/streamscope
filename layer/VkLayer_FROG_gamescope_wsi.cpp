@@ -12,6 +12,7 @@
 #include "../src/Utils/Defer.h"
 
 #include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
@@ -576,6 +577,9 @@ namespace GamescopeWSILayer {
 
     xcb_connection_t* connection;
     xcb_window_t window;
+    xcb_window_t contentWindow = XCB_NONE; // AGS: where bypassed content shows, set by canBypassXWayland
+    std::optional<xcb_window_t> ownToplevel;
+    std::chrono::steady_clock::time_point ownToplevelCheckedAt{};
     GamescopeLayerClient::Flags flags;
     bool hdrOutput;
 
@@ -617,25 +621,46 @@ namespace GamescopeWSILayer {
       // an HDR colorspace always bypasses. Wine also detaches while a
       // toplevel is transiently unmapped and refusing there wedges games
       // polling for HDR formats.
-      if (!hdrColorspace) {
+      // AGS: Gamescope never shows Wine's offscreen window, and with HDR output Wine's GDI blit
+      // onto the real toplevel stays black or stalls (an SDR swapchain) or drops HDR. So bypass it and put the
+      // content on the game's own toplevel (contentWindow). AGS_WSI_OFFSCREEN_TOPLEVEL=0 restores
+      // upstream: SDR falls back to Xwayland, HDR bypasses onto the hidden window.
+      bool offscreen = false;
+      {
         auto allowFlip = xcb::getPropertyValue<uint32_t>(connection, window, "_WINE_ALLOW_FLIP");
         if (allowFlip) {
-          if (*allowFlip == 0) {
-#if GAMESCOPE_WSI_BYPASS_DEBUG
-            fprintf(stderr, "[Gamescope WSI] Not bypassing: _WINE_ALLOW_FLIP is 0 for window 0x%x.\n", window);
-#endif
-            return false;
-          }
+          offscreen = *allowFlip == 0;
         } else if (auto parent = xcb::getParentWindow(connection, window)) {
           auto parentRect = xcb::getWindowRect(connection, *parent);
-          if (parentRect && parentRect->extent.width == 1 && parentRect->extent.height == 1 &&
+          offscreen = parentRect && parentRect->extent.width == 1 && parentRect->extent.height == 1 &&
               xcb::isOverrideRedirect(connection, *parent) &&
-              !xcb::hasProperty(connection, *parent, XCB_ATOM_WM_CLASS)) {
-#if GAMESCOPE_WSI_BYPASS_DEBUG
-            fprintf(stderr, "[Gamescope WSI] Not bypassing: window 0x%x is parked under Wine dummy parent 0x%x.\n", window, *parent);
-#endif
-            return false;
+              !xcb::hasProperty(connection, *parent, XCB_ATOM_WM_CLASS);
+        }
+      }
+      contentWindow = window;
+      if (offscreen) {
+        static const bool s_toplevel = [] { const char *v = getenv("AGS_WSI_OFFSCREEN_TOPLEVEL"); return !v || strcmp(v, "0"); }();
+        // With SDR output the Xwayland path carries the picture; the stream of an SDR output
+        // with bypassed offscreen content came out black (Rayman Legends Retold).
+        if (s_toplevel && (hdrOutput || hdrColorspace)) {
+          // The lookup walks the root's children; games ask for surface state every frame.
+          const auto now = std::chrono::steady_clock::now();
+          if (now - ownToplevelCheckedAt > std::chrono::seconds(2)) {
+            ownToplevel = xcb::getOwnToplevel(connection, uint32_t(getpid()));
+            ownToplevelCheckedAt = now;
           }
+          if (auto own = ownToplevel) {
+            if (*own != window) {
+              contentWindow = *own;
+              return true;
+            }
+          }
+        }
+        if (!hdrColorspace) {
+#if GAMESCOPE_WSI_BYPASS_DEBUG
+          fprintf(stderr, "[Gamescope WSI] Not bypassing: offscreen Wine window 0x%x.\n", window);
+#endif
+          return false;
         }
       }
 
@@ -715,6 +740,9 @@ namespace GamescopeWSILayer {
     VkExtent2D extent;
     uint32_t serverId = 0;
     bool isHdrColorspace = false;
+    // AGS: the X window whose content this swapchain replaces. Normally the surface's window;
+    // for an HDR swapchain on a Wine offscreen client window, the game's own toplevel.
+    xcb_window_t contentWindow = XCB_NONE;
     std::unique_ptr<std::atomic<bool>> retired = std::make_unique<std::atomic<bool>>(false);
     bool presentTimingEnabled = false;
     PresentTimingQueue timingQueue;
@@ -1545,6 +1573,12 @@ namespace GamescopeWSILayer {
                                   pCreateInfo->imageColorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
       const bool canBypass = gamescopeSurface->canBypassXWayland(hdrColorspace);
 
+      // AGS: canBypassXWayland chose the window the content replaces (the game's toplevel for
+      // a Wine offscreen client window).
+      xcb_window_t contentWindow = gamescopeSurface->contentWindow ? gamescopeSurface->contentWindow : gamescopeSurface->window;
+      if (canBypass && contentWindow != gamescopeSurface->window)
+        fprintf(stderr, "[Gamescope WSI] Offscreen window 0x%x shows on toplevel 0x%x\n", gamescopeSurface->window, contentWindow);
+
       VkSwapchainCreateInfoKHR swapchainInfo = *pCreateInfo;
       swapchainInfo.flags &= ~VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
 
@@ -1686,6 +1720,7 @@ namespace GamescopeWSILayer {
           .extent              = pCreateInfo->imageExtent,
           .serverId            = serverId,
           .isHdrColorspace     = hdrColorspace,
+          .contentWindow       = contentWindow,
           .presentTimingEnabled = !!(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) &&
             gamescope_swapchain_factory_v2_get_version(gamescopeSurface->waylandObjects.gamescopeSwapchainFactory.get()) >= 2,
         });
@@ -2057,7 +2092,10 @@ namespace GamescopeWSILayer {
           auto gamescopeSurface = gamescopeSurfaces.find(gamescopeSwapchain->surface);
           if (gamescopeSwapchain->isWayland || gamescopeSwapchain->isBypassingXWayland) {
             if (!gamescopeSwapchain->isWayland) {
-              gamescope_swapchain_override_window_content(gamescopeSwapchain->object, gamescopeSwapchain->serverId, gamescopeSurface->window);
+              // AGS: the surface's current content window, as Wine can move the window between
+              // its toplevel and an offscreen parent while the swapchain lives.
+              xcb_window_t content = gamescopeSurface->contentWindow ? gamescopeSurface->contentWindow : gamescopeSwapchain->contentWindow;
+              gamescope_swapchain_override_window_content(gamescopeSwapchain->object, gamescopeSwapchain->serverId, content ? content : gamescopeSurface->window);
             }
             VkPresentModeKHR presentMode = oOriginalPresentModeInfo ? oOriginalPresentModeInfo->pPresentModes[i] : gamescopeSwapchain->presentMode;
             if (forceFifo && !frameLimiterAware)
