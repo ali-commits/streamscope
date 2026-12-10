@@ -2408,8 +2408,10 @@ bool MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 	{
 		if ( commit_t *pCommit = get_window_last_done_commit_peek( window ); pCommit && pCommit->vulkanTex )
 		{
-			sourceWidth = pCommit->vulkanTex->width();
-			sourceHeight = pCommit->vulkanTex->height();
+			const auto size = ags_cursor::CursorSourceSize( { sourceWidth, sourceHeight },
+				ags_cursor::Size{ (int32_t)pCommit->vulkanTex->width(), (int32_t)pCommit->vulkanTex->height() } );
+			sourceWidth = size.width;
+			sourceHeight = size.height;
 		}
 	}
 
