@@ -1079,6 +1079,19 @@ namespace gamescope
         }
     }
 
+    // AGS switches a windowed local game to fullscreen once the game itself runs: gamescopectl fullscreen 1.
+    static ConVar<bool> cv_fullscreen( "fullscreen", false, "Make the nested Wayland window fullscreen (1) or windowed (0). No effect on other backends.",
+    []( ConVar<bool> &cvFullscreen )
+    {
+        CWaylandBackend *pBackend = dynamic_cast<CWaylandBackend *>( ::GetBackend() );
+        if ( !pBackend || !pBackend->GetCurrentConnector() )
+            return;
+
+        static_cast<CWaylandConnector *>( pBackend->GetCurrentConnector() )->SetFullscreen( cvFullscreen );
+        // Present applies the state, so make sure one comes even if the game is not drawing.
+        force_repaint();
+    });
+
     int CWaylandConnector::Present( const FrameInfo_t *pFrameInfo, bool bAsync )
     {
         UpdateFullscreenState();
