@@ -256,7 +256,7 @@ namespace gamescope
 			uSDLWindowFlags |= SDL_WINDOW_KEYBOARD_GRABBED;
 
 		m_pWindow = SDL_CreateWindow(
-			"gamescope",
+			"Streamscope",
 			SDL_WINDOWPOS_UNDEFINED_DISPLAY( g_nNestedDisplayIndex ),
 			SDL_WINDOWPOS_UNDEFINED_DISPLAY( g_nNestedDisplayIndex ),
 			g_nOutputWidth,
@@ -575,7 +575,7 @@ namespace gamescope
 
 		m_uUserEventIdBase = SDL_RegisterEvents( GAMESCOPE_SDL_EVENT_COUNT );
 
-		SDL_SetHint( SDL_HINT_APP_NAME, "Gamescope" );
+		SDL_SetHint( SDL_HINT_APP_NAME, "Streamscope" );
 		SDL_SetHint( SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1" );
 
 		if ( SDL_Init( SDL_INIT_VIDEO | SDL_INIT_EVENTS ) != 0 )
@@ -899,7 +899,7 @@ namespace gamescope
 					{
 						std::shared_ptr<std::string> pAppTitle = m_pApplicationTitle;
 
-						std::string szTitle = pAppTitle ? *pAppTitle : "gamescope";
+						std::string szTitle = pAppTitle ? *pAppTitle : "Streamscope";
 						if ( g_bGrabbed )
 							szTitle += " (grabbed)";
 						SDL_SetWindowTitle( m_Connector.GetSDLWindow(), szTitle.c_str() );
