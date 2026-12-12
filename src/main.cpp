@@ -16,12 +16,14 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 
 #include <getopt.h>
 #include <signal.h>
 #include <unistd.h>
 #include <float.h>
 #include <climits>
+#include <cerrno>
 
 #include "main.hpp"
 #include "ags_cursor.hpp"
@@ -1128,7 +1130,28 @@ int main(int argc, char **argv)
 	steamCompMgrThread.join();
 
 	gamescope::Process::KillAllChildren( getpid(), SIGTERM );
-	gamescope::Process::WaitForAllChildren();
+
+	const char *pszAgs = getenv( "AGS_STREAMSCOPE" );
+	if ( !pszAgs || strcmp( pszAgs, "1" ) )
+	{
+		gamescope::Process::WaitForAllChildren();
+		return 0;
+	}
+
+	// AGS closes the game (graceful, then forced). Nothing answers the desktop's pings
+	// while we wait here, so a slow Wine exit would show "not responding": give it a second, then go.
+	for ( int nSleeps = 0; nSleeps < 100; )
+	{
+		pid_t nPid = waitpid( -1, nullptr, WNOHANG );
+		if ( nPid == -1 && errno != EINTR )
+			return 0;
+		if ( nPid == 0 )
+		{
+			usleep( 10'000 );
+			nSleeps++;
+		}
+	}
+	fprintf( stderr, "streamscope: children still running at exit, AGS closes them\n" );
 }
 
 static void steamCompMgrThreadRun(int argc, char **argv)
