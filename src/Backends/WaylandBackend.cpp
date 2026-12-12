@@ -7,6 +7,7 @@
 #include "Utils/Defer.h"
 #include "Utils/Algorithm.h"
 #include "convar.h"
+#include "main.hpp"
 #include "refresh_rate.h"
 #include "waitable.h"
 #include "Utils/TempFiles.h"
@@ -1083,6 +1084,10 @@ namespace gamescope
     static ConVar<bool> cv_fullscreen( "fullscreen", false, "Make the nested Wayland window fullscreen (1) or windowed (0). No effect on other backends.",
     []( ConVar<bool> &cvFullscreen )
     {
+        // g_bRun is false before steamcompmgr_exit deletes the backend, so a late call during shutdown does nothing.
+        if ( !g_bRun )
+            return;
+
         CWaylandBackend *pBackend = dynamic_cast<CWaylandBackend *>( ::GetBackend() );
         if ( !pBackend || !pBackend->GetCurrentConnector() )
             return;
