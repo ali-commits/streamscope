@@ -2500,7 +2500,7 @@ static int g_wlserverNudgePipe[2] = {-1, -1};
 
 void wlserver_run(void)
 {
-	pthread_setname_np( pthread_self(), "gamescope-wl" );
+	pthread_setname_np( pthread_self(), "streamscope" ); // main thread: this is the process name ps shows
 
 	if ( pipe2( g_wlserverNudgePipe, O_CLOEXEC | O_NONBLOCK ) != 0 )
 	{
