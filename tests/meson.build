@@ -47,3 +47,6 @@ test('ags_output_mode', ags_output_mode_test)
 
 ags_cursor_test = executable('ags_cursor_test', 'test_ags_cursor.cpp', include_directories: srcdir)
 test('ags_cursor', ags_cursor_test)
+
+ags_identity_test = executable('ags_identity_test', 'test_ags_identity.cpp')
+test('ags_identity', ags_identity_test)

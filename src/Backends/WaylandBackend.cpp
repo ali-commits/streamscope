@@ -11,6 +11,7 @@
 #include "refresh_rate.h"
 #include "waitable.h"
 #include "Utils/TempFiles.h"
+#include "ags_identity.hpp"
 
 #include <cstring>
 #include <unordered_map>
@@ -1300,7 +1301,7 @@ namespace gamescope
     }
     void CWaylandConnector::SetTitle( std::shared_ptr<std::string> pAppTitle )
     {
-        std::string szTitle = pAppTitle ? *pAppTitle : "Streamscope";
+        std::string szTitle = pAppTitle ? *pAppTitle : ags_identity::title();
         if ( g_bGrabbed )
             szTitle += " (grabbed)";
         libdecor_frame_set_title( m_Planes[0].GetFrame(), szTitle.c_str() );
@@ -1463,8 +1464,8 @@ namespace gamescope
         {
 			wl_proxy_set_tag( (wl_proxy *)m_pSurface, &GAMESCOPE_toplevel_tag );
             m_pFrame = libdecor_decorate( m_pBackend->GetLibDecor(), m_pSurface, &s_LibDecorFrameInterface, this );
-            libdecor_frame_set_title( m_pFrame, "Streamscope" );
-            libdecor_frame_set_app_id( m_pFrame, "streamscope" );
+            libdecor_frame_set_title( m_pFrame, ags_identity::title().c_str() );
+            libdecor_frame_set_app_id( m_pFrame, ags_identity::app_id().c_str() );
             libdecor_frame_map( m_pFrame );
         }
         else
@@ -1693,7 +1694,7 @@ namespace gamescope
         // Unmapping resets the toplevel, so restore it before the next initial commit.
         if ( m_bToplevelStateReset )
         {
-            libdecor_frame_set_app_id( m_pFrame, "streamscope" );
+            libdecor_frame_set_app_id( m_pFrame, ags_identity::app_id().c_str() );
             // libdecor skips a title it already sent.
             xdg_toplevel_set_title( GetXdgToplevel(), libdecor_frame_get_title( m_pFrame ) );
             m_bToplevelStateReset = false;

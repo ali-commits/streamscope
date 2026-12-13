@@ -13,9 +13,21 @@ below each start at Valve's Gamescope 3.17.0 (e6674a98118ca7b098b98a3874b8f195ae
 | `ags/pipewire-startup` | Guard PipeWire allocations before backend startup |
 | `ags/capture-gap` | Copy a single opaque 8-bit game surface into the SDR capture instead of running the blit (same codes, less GPU time); starts at `ags/main`; `AGS_CAPTURE_DIRECT_COPY=0` restores the blit |
 | `fix/centered-fullscreen-child` | WSI: a game's child window at its own mode inside a root-sized fullscreen toplevel flips (HDR, centred) as the toplevel's direct child when nothing else is mapped there; the cursor follows a committed buffer smaller than the window, like the picture; starts at `fix/offscreen-toplevel` |
+| `ags/game-identity` | Name the window and process after the game AGS runs (see Game identity); starts at `ags/main` |
 
 The integration branch is `ags/main`. Its source integration commit
 `0852177a9af81a45545ae0c25f629ede2ee9ee79` has the same tree as Valve 3.17.0 with the former AGS patch applied.
+
+## Game identity
+
+AGS sets these so a nested game looks like itself on the desktop. Unset (or invalid)
+means the Streamscope defaults, exactly as before.
+
+| Variable | Effect |
+| --- | --- |
+| `AGS_STREAMSCOPE_APP_ID` | Wayland xdg_toplevel app_id on the Wayland backend (also re-set after an unmap); the SDL backend keeps its default. 1 to 255 bytes of `[A-Za-z0-9._-]`; anything else is ignored with one log line and `streamscope` is used |
+| `AGS_STREAMSCOPE_TITLE` | Window title when the focused game has no title of its own (also the initial title and the SDL app name). Cut to 256 bytes on a UTF-8 boundary; empty means `Streamscope` |
+| `AGS_STREAMSCOPE_NAME` | Main thread name, which `ps`, `top` and system monitors show. Cut to 15 bytes on a UTF-8 boundary; empty means `streamscope`. Other threads keep their names |
 
 ## Upstream candidates
 

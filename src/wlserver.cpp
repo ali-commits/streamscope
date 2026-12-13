@@ -1,3 +1,4 @@
+#include "ags_identity.hpp"
 #include "ags_ready.hpp"
 #include <xkbcommon/xkbcommon-keysyms.h>
 #define _GNU_SOURCE 1
@@ -2500,7 +2501,7 @@ static int g_wlserverNudgePipe[2] = {-1, -1};
 
 void wlserver_run(void)
 {
-	pthread_setname_np( pthread_self(), "streamscope" ); // main thread: this is the process name ps shows
+	pthread_setname_np( pthread_self(), ags_identity::process_name().c_str() ); // main thread: this is the process name ps shows
 
 	if ( pipe2( g_wlserverNudgePipe, O_CLOEXEC | O_NONBLOCK ) != 0 )
 	{
