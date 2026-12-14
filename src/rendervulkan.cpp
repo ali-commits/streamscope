@@ -2419,9 +2419,13 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 	int32_t nMemoryType = g_device.findMemoryType(properties, memRequirements.memoryTypeBits);
 	if ( nMemoryType < 0 && flags.bFlippable && flags.bMappable )
 	{
-		// Cross-GPU output: the driver keeps exportable images out of host memory, so let it place them.
-		vk_log.infof( "no host-visible memory for an exportable linear output image, using device memory" );
-		nMemoryType = g_device.findMemoryType(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memRequirements.memoryTypeBits);
+		// Cross-GPU output: any host-visible type still keeps it in system memory; only then device memory.
+		nMemoryType = g_device.findMemoryType(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, memRequirements.memoryTypeBits);
+		if ( nMemoryType < 0 )
+		{
+			vk_log.infof( "no host-visible memory for an exportable linear output image, using device memory" );
+			nMemoryType = g_device.findMemoryType(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memRequirements.memoryTypeBits);
+		}
 		if ( nMemoryType < 0 )
 			nMemoryType = g_device.findMemoryType(0, memRequirements.memoryTypeBits);
 	}
@@ -2731,7 +2735,9 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 		}
 	}
 
-	if ( flags.bMappable )
+	// Cross-GPU output may sit in device memory (see the memory type choice above); nothing maps it then.
+	const bool bHostVisible = nMemoryType >= 0 && ( g_device.memoryTypeFlags( nMemoryType ) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT );
+	if ( flags.bMappable && ( bHostVisible || pExistingImageToReuseMemory ) )
 	{
 		if (pExistingImageToReuseMemory)
 		{
@@ -3505,7 +3511,7 @@ static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
 	pOutput->presentImages.clear();
 	if ( GetBackend()->PresentsToOtherGpu() )
 	{
-		bCrossGpuCopy = !vulkan_linear_export_supported( pOutput->uOutputFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT );
+		bCrossGpuCopy = !vulkan_linear_export_supported( pOutput->uOutputFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT );
 		if ( bCrossGpuCopy )
 			outputImageflags.bFlippable = false;
 		else
