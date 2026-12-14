@@ -31,6 +31,7 @@ means the Streamscope defaults, exactly as before.
 | `AGS_STREAMSCOPE_NAME` | Main thread name, which `ps`, `top` and system monitors show. Cut to 15 bytes on a UTF-8 boundary; empty means `streamscope`. Other threads keep their names |
 | `AGS_STREAMSCOPE_ICON_THEME` | An icon theme folder (AGS passes `~/.local/share/icons`). The focused game window's own icon (the largest `_NET_WM_ICON` image) is saved as `hicolor/<size>x<size>/apps/<app_id>.png`, replacing the one before, and `hicolor` is touched so the shell reloads the themed icon the desktop entry names. For shells that ignore `xdg_toplevel_icon` (GNOME) and cache an icon given by path. AGS removes the file when the game ends |
 | `AGS_ONE_MODE` | Set: the game's Xwayland does not force XRandR emulation, so it offers only the session's game size (`-w`/`-h`) and a mode the game saved on another device is not valid. AGS sets it for local play, with Wine's fullscreen hack off, so a game renders at the screen's size and the picture and pointer map 1:1. Unset keeps upstream behaviour (streams keep the emulated modes for Follow the game) |
+| (vblank) | Streamscope keeps its own clock for `-r` (nested refresh) only when that rate differs from the host's real refresh by more than 1 Hz; otherwise it follows the host's vblank. Two free-running clocks a few mHz apart (60.000 against 60.001) drift through each other, and while the phase is bad a FIFO game locks to half rate for tens of seconds. Logged once as `AGS rate:` |
 
 ## Follow the game window
 
