@@ -28,6 +28,7 @@ means the Streamscope defaults, exactly as before.
 | `AGS_STREAMSCOPE_APP_ID` | Wayland xdg_toplevel app_id on the Wayland backend (also re-set after an unmap); the SDL backend keeps its default. 1 to 255 bytes of `[A-Za-z0-9._-]`; anything else is ignored with one log line and `streamscope` is used |
 | `AGS_STREAMSCOPE_TITLE` | Window title when the focused game has no title of its own (also the initial title and the SDL app name). Cut to 256 bytes on a UTF-8 boundary; empty means `Streamscope` |
 | `AGS_STREAMSCOPE_NAME` | Main thread name, which `ps`, `top` and system monitors show. Cut to 15 bytes on a UTF-8 boundary; empty means `streamscope`. Other threads keep their names |
+| `AGS_STREAMSCOPE_DESKTOP_ENTRY`, `AGS_STREAMSCOPE_ICON_STEM` | Both set: the focused game window's own icon (the largest `_NET_WM_ICON` image) is saved as `<stem>-<n>.png` and the entry's `Icon=` line is pointed at it, for shells that ignore `xdg_toplevel_icon` (GNOME). Only an entry that exists is changed. The previous icon file is removed; AGS removes the last one |
 
 ## Upstream candidates
 

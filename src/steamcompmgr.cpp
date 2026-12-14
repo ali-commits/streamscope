@@ -115,6 +115,7 @@
 static const int g_nBaseCursorScale = 36;
 
 #include "ags_cursor.hpp"
+#include "ags_identity.hpp"
 #if HAVE_PIPEWIRE
 #include "pipewire.hpp"
 #endif
@@ -5340,6 +5341,63 @@ DumpFocusInfo()
 	}
 }
 
+// Save the focused game window's own icon for AGS and point its desktop entry at it
+// (AGS_STREAMSCOPE_DESKTOP_ENTRY, AGS_STREAMSCOPE_ICON_STEM). A new file name each time, so
+// the shell loads it afresh; the previous one is removed.
+static void
+ags_save_window_icon( const std::shared_ptr<std::vector<uint32_t>> &pIcon )
+{
+	static std::vector<uint32_t> s_lastIcon;
+	static std::string s_lastPath;
+	static unsigned s_nSaved = 0;
+	const std::string &entry = ags_identity::desktop_entry();
+	const std::string &stem = ags_identity::icon_stem();
+	if ( entry.empty() || stem.empty() || !pIcon || *pIcon == s_lastIcon )
+		return;
+	ags_identity::Icon icon = ags_identity::largest_icon( *pIcon );
+	if ( icon.rgba.empty() )
+		return;
+	s_lastIcon = *pIcon;
+
+	std::ifstream in( entry );
+	if ( !in )
+		return; // AGS has not written the entry, or already removed it
+	std::string text( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+	in.close();
+
+	std::string path = stem + "-" + std::to_string( ++s_nSaved ) + ".png";
+	std::string tmp = path + ".tmp";
+	if ( !stbi_write_png( tmp.c_str(), icon.width, icon.height, 4, icon.rgba.data(), icon.width * 4 ) ||
+	     rename( tmp.c_str(), path.c_str() ) != 0 )
+	{
+		unlink( tmp.c_str() );
+		xwm_log.errorf( "AGS window icon: could not write %s", path.c_str() );
+		return;
+	}
+	std::string entryTmp = entry + ".tmp";
+	{
+		std::ofstream out( entryTmp, std::ios::trunc );
+		out << ags_identity::entry_with_icon( text, path );
+		if ( !out.flush() )
+		{
+			out.close();
+			unlink( entryTmp.c_str() );
+			unlink( path.c_str() );
+			xwm_log.errorf( "AGS window icon: could not write %s", entryTmp.c_str() );
+			return;
+		}
+	}
+	if ( rename( entryTmp.c_str(), entry.c_str() ) != 0 )
+	{
+		unlink( entryTmp.c_str() );
+		unlink( path.c_str() );
+		return;
+	}
+	if ( !s_lastPath.empty() )
+		unlink( s_lastPath.c_str() );
+	s_lastPath = path;
+}
+
 static void
 determine_and_apply_focus( global_focus_t *pFocus )
 {
@@ -5784,6 +5842,7 @@ determine_and_apply_focus( global_focus_t *pFocus )
 			{
 				pFocus->GetNestedHints()->SetTitle( pFocus->focusWindow->title );
 				pFocus->GetNestedHints()->SetIcon( pFocus->focusWindow->icon );
+				ags_save_window_icon( pFocus->focusWindow->icon );
 			}
 		}
 		else
@@ -7435,7 +7494,10 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 				if (ev->window == x11_win(pFocus->focusWindow))
 				{
 					if ( pFocus->GetNestedHints() )
+					{
 						pFocus->GetNestedHints()->SetIcon( w->icon );
+						ags_save_window_icon( w->icon );
+					}
 				}
 			}
 		}
