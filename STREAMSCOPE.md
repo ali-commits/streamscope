@@ -35,17 +35,29 @@ means the Streamscope defaults, exactly as before.
 
 The Wayland backend binds linux-dmabuf version 4 and compares the default feedback's
 main device with its own Vulkan device (primary or render node). When they differ, the
-host compositor only ever gets images from a ring of three linear images in host memory,
-exported as dma-bufs with the LINEAR modifier. Game and other client buffers never reach
+host compositor only ever gets images from rings of three linear images in host memory,
+exported as dma-bufs with the LINEAR modifier: one in the output format (10-bit when the
+host's main device takes a 10-bit format LINEAR) for composites, and one in the opaque 8-bit
+format it takes LINEAR (XRGB8888, else XBGR8888) for copies. When both formats are the same,
+or the main device takes no opaque 8-bit format LINEAR, there is one ring (and with no such
+format nothing is copied). Both are made with the output images, remade on resize, and
+each image is imported into the host compositor once. Game and other client buffers never reach
 it, and the formats offered to games are not limited to what it imports. The decision is
 made before the Vulkan queues are created. Same GPU, or no version 4: planes as before,
 unchanged.
 
 Each frame takes one of two paths:
 
-- **Copy**: one opaque layer that fills the output 1:1 in the output's own format, SDR,
-  with nothing Streamscope would composite on one GPU either (no overlay, cursor layer,
-  upscaler, blur, fade, colour slider, ReShade, rotation). The game's buffer is copied as
+- **Copy**: one opaque layer that fills the output 1:1 in the copy ring's format
+  (B8G8R8A8 or R8G8B8A8, UNORM or sRGB views alike), SDR content (LINEAR, that is an 8-bit
+  buffer read through its sRGB view, SRGB or passthrough) on an SDR output with no colour
+  matrix, and nothing Streamscope would composite on one GPU either (no overlay, cursor layer,
+  upscaler, blur, fade, colour slider, ReShade, rotation). For such a layer the composite
+  decodes sRGB, applies the Gamma 2.2 shaper and 3D LUTs (identity unless looks, night mode,
+  SDR gain or a colour override are set, which the same-GPU plane path ignores too) and
+  encodes sRGB again, so it writes the game's own codes. Copies start after three eligible
+  frames in a row, so a frame that alternates (a cursor every other frame) does not switch
+  the buffer format the host gets on every frame; leaving is immediate. The game's buffer is copied as
   is into a ring image with `vkCmdCopyImage` on a transfer-only queue family (the copy
   engine; video and optical flow families that also list transfer do not count) when the
   device has one, else on the composite queue. The pixels are the

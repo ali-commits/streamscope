@@ -19,7 +19,7 @@ static FrameFacts Fullscreen()
 	f.bScaleOne = f.bOffsetZero = f.bOpacityOne = true;
 	f.bSameFormat = true;
 	f.bTransferSrc = true;
-	f.bSdr = true;
+	f.bSdrContent = true;
 	return f;
 }
 
@@ -129,8 +129,38 @@ int main()
 		assert( Reason( f ) == "format" );
 
 		f = Fullscreen();
-		f.bSdr = false; // HDR content or output
+		f.bSameFormat = false; // B8G8R8A8 game, 10-bit ring: the host offers no LINEAR 8-bit format
+		assert( Reason( f ) == "format" );
+
+		f = Fullscreen();
+		f.bSdrContent = false; // scRGB or PQ content
 		assert( Reason( f ) == "colour" );
+		f = Fullscreen();
+		f.bOutputPq = true; // HDR output
+		assert( Reason( f ) == "colour" );
+		f = Fullscreen();
+		f.bCtm = true; // a colour matrix the composite would apply
+		assert( Reason( f ) == "colour" );
+	}
+
+	// Copies start after three eligible frames in a row and stop at once.
+	{
+		const PathChoice copy{ Path::Copy, "copy" }, layers{ Path::Composite, "layers" };
+		CopyGate g;
+		assert( std::string( g.gate( copy ).pszReason ) == "settling" );
+		assert( std::string( g.gate( copy ).pszReason ) == "settling" );
+		assert( g.gate( copy ).ePath == Path::Copy );
+		assert( g.gate( copy ).ePath == Path::Copy );
+		assert( std::string( g.gate( layers ).pszReason ) == "layers" );
+		// A cursor every other frame never reaches the copy path.
+		for ( int i = 0; i < 10; i++ )
+		{
+			assert( g.gate( copy ).ePath == Path::Composite );
+			assert( g.gate( layers ).ePath == Path::Composite );
+		}
+		g.gate( copy );
+		g.gate( copy );
+		assert( g.gate( copy ).ePath == Path::Copy );
 	}
 
 	// Ring slots: the free one used longest ago; none when all are read or written.

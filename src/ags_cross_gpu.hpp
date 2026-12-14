@@ -109,7 +109,9 @@ namespace ags_cross_gpu
 		bool bSrcAlpha = false;          // the game's format carries alpha
 		bool bDstAlpha = false;          // the linear image's format carries alpha
 		bool bTransferSrc = false;       // the imported buffer allows copies from it
-		bool bSdr = false;               // sRGB or passthrough content, SDR output
+		bool bOutputPq = false;          // HDR output
+		bool bSdrContent = false;        // LINEAR (8888 sRGB through an sRGB view), SRGB or passthrough
+		bool bCtm = false;               // a colour matrix on the layer
 	};
 
 	struct PathChoice
@@ -135,10 +137,34 @@ namespace ags_cross_gpu
 			return Composite( "alpha" );
 		if ( !f.bSameFormat || !f.bTransferSrc )
 			return Composite( "format" );
-		if ( !f.bSdr )
+		if ( f.bOutputPq || !f.bSdrContent || f.bCtm )
 			return Composite( "colour" );
 		return { Path::Copy, "copy" };
 	}
+
+	// Copies go to their own 8-bit ring, composites to the output-format ring, so a path change
+	// changes the buffer format the host compositor gets. Copies start only after a few eligible
+	// frames in a row, so a frame that alternates (a cursor shown every other frame) stays composited;
+	// the composite needs no wait, so leaving the copy path is immediate.
+	struct CopyGate
+	{
+		static constexpr uint32_t k_uSettleFrames = 3;
+		uint32_t uStreak = 0;
+
+		PathChoice gate( PathChoice choice )
+		{
+			if ( choice.ePath != Path::Copy )
+			{
+				uStreak = 0;
+				return choice;
+			}
+			if ( uStreak < k_uSettleFrames )
+				uStreak++;
+			if ( uStreak < k_uSettleFrames )
+				return { Path::Composite, "settling" };
+			return choice;
+		}
+	};
 
 	// One linear image of the ring.
 	struct Slot

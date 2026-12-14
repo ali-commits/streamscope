@@ -3553,6 +3553,7 @@ static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
 	// (AGS_STREAMSCOPE_CROSS_GPU_COMPOSITE=linear, when the device can).
 	const bool bCrossGpu = GetBackend()->PresentsToOtherGpu();
 	pOutput->presentImages.clear();
+	pOutput->copyImages.clear();
 	if ( bCrossGpu )
 	{
 		const bool bLinearOutput = ags_cross_gpu::switches().eComposite == ags_cross_gpu::CompositeTarget::LinearHost &&
@@ -3627,6 +3628,23 @@ static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
 				return false;
 			}
 		}
+
+		// Composites keep the (10-bit) output format; a game buffer's copy needs its own 8-bit format to keep every bit.
+		const uint32_t uCopyFormat = GetBackend()->GetCrossGpuCopyFormat();
+		if ( uCopyFormat != DRM_FORMAT_INVALID && uCopyFormat != uDRMFormat )
+		{
+			pOutput->copyImages.resize( 3 );
+			for ( auto &pImage : pOutput->copyImages )
+			{
+				pImage = new CVulkanTexture();
+				if ( !pImage->BInit( uOutputWidth, uOutputHeight, 1u, uCopyFormat, presentFlags ) )
+				{
+					vk_log.errorf( "failed to allocate a linear cross-GPU copy image" );
+					return false;
+				}
+			}
+		}
+		vk_log.infof( "Cross-GPU rings: composite 0x%08x, copy 0x%08x", uDRMFormat, pOutput->copyImages.empty() ? uDRMFormat : uCopyFormat );
 	}
 
 	// Oh no.
@@ -3687,6 +3705,7 @@ static bool vulkan_ensure_output_images()
 	pOutput->outputImages.clear();
 	pOutput->outputImagesPartialOverlay.clear();
 	pOutput->presentImages.clear();
+	pOutput->copyImages.clear();
 	return false;
 }
 
@@ -3708,6 +3727,7 @@ bool vulkan_remake_output_images()
 		pOutput->outputImages.clear();
 		pOutput->outputImagesPartialOverlay.clear();
 		pOutput->presentImages.clear();
+		pOutput->copyImages.clear();
 		pOutput->temporaryHackyBlankImage = vulkan_create_debug_blank_texture();
 		return true;
 	}
@@ -5176,4 +5196,10 @@ std::vector<gamescope::OwningRc<CVulkanTexture>> &vulkan_cross_gpu_ring()
 {
 	vulkan_ensure_output_images();
 	return g_output.presentImages;
+}
+
+std::vector<gamescope::OwningRc<CVulkanTexture>> &vulkan_cross_gpu_copy_ring()
+{
+	vulkan_ensure_output_images();
+	return g_output.copyImages;
 }

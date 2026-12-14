@@ -346,6 +346,9 @@ namespace gamescope
         // The host compositor reads our output on another GPU: present only composited,
         // linear output images, and never hand it client buffers.
         virtual bool PresentsToOtherGpu() const { return false; }
+        // Across GPUs: the opaque 8-bit format the host compositor's main device takes LINEAR,
+        // for the ring the game's buffer is copied into; DRM_FORMAT_INVALID when there is none.
+        virtual uint32_t GetCrossGpuCopyFormat() const { return DRM_FORMAT_INVALID; }
         // Called once the Vulkan device's DRM nodes are known and before its queues are made.
         virtual void DecidePresentation() {}
 		inline bool SupportsFormat( uint32_t uDrmFormat ) const

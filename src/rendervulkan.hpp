@@ -512,6 +512,8 @@ uint64_t vulkan_cross_gpu_completed();
 std::optional<uint64_t> vulkan_cross_gpu_gpu_ns( uint32_t uFrame );
 // The linear images the host compositor reads.
 std::vector<gamescope::OwningRc<CVulkanTexture>> &vulkan_cross_gpu_ring();
+// The ring for copies of a game buffer; empty when copies use vulkan_cross_gpu_ring().
+std::vector<gamescope::OwningRc<CVulkanTexture>> &vulkan_cross_gpu_copy_ring();
 bool vulkan_supports_modifiers(void);
 
 gamescope::Rc<CVulkanTexture> vulkan_create_1d_lut(uint32_t size);
@@ -627,6 +629,9 @@ struct VulkanOutput_t
 	std::vector<gamescope::OwningRc<CVulkanTexture>> outputImagesPartialOverlay;
 	// Cross-GPU only: the linear images the other GPU reads.
 	std::vector<gamescope::OwningRc<CVulkanTexture>> presentImages;
+	// Cross-GPU only: the 8-bit linear images game buffers are copied into, when presentImages
+	// have another format; empty means copies use presentImages.
+	std::vector<gamescope::OwningRc<CVulkanTexture>> copyImages;
 	gamescope::OwningRc<CVulkanTexture> temporaryHackyBlankImage;
 
 	uint32_t uOutputFormat = DRM_FORMAT_INVALID;

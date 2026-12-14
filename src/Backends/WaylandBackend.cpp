@@ -519,7 +519,7 @@ namespace gamescope
         {
             uint64_t ulPoint = 0;
             uint32_t uFrame = 0;                   // vulkan_cross_gpu frame (timing)
-            std::optional<uint32_t> oSlot;         // ring slot, none for a linear output image
+            std::optional<uint32_t> oSlot;         // m_CrossGpuSlots index, none for a linear output image
             gamescope::Rc<CVulkanTexture> pSrc;    // held until the copy has read it
             gamescope::Rc<CVulkanTexture> pImage;  // what the host compositor reads
             GamescopeAppTextureColorspace eColorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
@@ -543,7 +543,9 @@ namespace gamescope
         bool m_bCrossGpuSyncobj = false;         // linux-drm-syncobj in use
         uint32_t m_uCrossGpuNoSlot = 0;          // presents in a row with every ring image busy
         std::optional<CrossGpuFrame_t> m_oCrossGpuPending;
-        std::array<CrossGpuSlot_t, k_uCrossGpuRing> m_CrossGpuSlots{};
+        // The composite ring, then the copy ring (unused when copies use the composite ring).
+        std::array<CrossGpuSlot_t, 2 * k_uCrossGpuRing> m_CrossGpuSlots{};
+        ags_cross_gpu::CopyGate m_CrossGpuCopyGate;
         uint64_t m_ulCrossGpuFrames = 0;
         ags_cross_gpu::Stats m_CrossGpuStats;
         uint64_t m_ulCrossGpuStatsStart = 0;
@@ -794,6 +796,7 @@ namespace gamescope
         virtual bool UsesModifiers() const override;
         virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const override;
         virtual bool PresentsToOtherGpu() const override { return m_bCrossGpu; }
+        virtual uint32_t GetCrossGpuCopyFormat() const override;
         virtual void DecidePresentation() override;
 
         wl_buffer *CreateHostBuffer( wlr_dmabuf_attributes *pDmaBuf );
@@ -1722,13 +1725,16 @@ namespace gamescope
 
         if ( m_bVisible )
         {
-            std::vector<OwningRc<CVulkanTexture>> &ring = vulkan_cross_gpu_ring();
-            if ( ring.size() != k_uCrossGpuRing || !ring[0] )
+            std::vector<OwningRc<CVulkanTexture>> &compositeRing = vulkan_cross_gpu_ring();
+            std::vector<OwningRc<CVulkanTexture>> &ownCopyRing = vulkan_cross_gpu_copy_ring();
+            const bool bOwnCopyRing = !ownCopyRing.empty();
+            std::vector<OwningRc<CVulkanTexture>> &copyRing = bOwnCopyRing ? ownCopyRing : compositeRing;
+            if ( compositeRing.size() != k_uCrossGpuRing || !compositeRing[0] || copyRing.size() != k_uCrossGpuRing || !copyRing[0] )
             {
                 xdg_log.errorf( "Cross-GPU: no linear images" );
                 return -EINVAL;
             }
-            CVulkanTexture *pRing0 = ring[0].get();
+            CVulkanTexture *pCopy0 = copyRing[0].get();
 
             const FrameInfo_t::Layer_t *pLayer0 = pFrameInfo->layers.count() ? &pFrameInfo->layers.get( 0 ) : nullptr;
             CVulkanTexture *pTex = pLayer0 ? pLayer0->tex.get() : nullptr;
@@ -1740,30 +1746,46 @@ namespace gamescope
                 .bTexture           = pTex != nullptr,
                 .uTexWidth          = pTex ? pTex->width() : 0,
                 .uTexHeight         = pTex ? pTex->height() : 0,
-                .uOutWidth          = pRing0->width(),
-                .uOutHeight         = pRing0->height(),
+                .uOutWidth          = pCopy0->width(),
+                .uOutHeight         = pCopy0->height(),
                 .bScaleOne          = pLayer0 && close_enough( pLayer0->scale.x, 1.0f ) && close_enough( pLayer0->scale.y, 1.0f ),
                 .bOffsetZero        = pLayer0 && close_enough( pLayer0->offset.x, 0.0f ) && close_enough( pLayer0->offset.y, 0.0f ),
                 .bOpacityOne        = pLayer0 && close_enough( pLayer0->opacity, 1.0f ),
-                .bSameFormat        = pTex && pTex->format() == pRing0->format(),
+                .bSameFormat        = pTex && ToLinearVulkanFormat( pTex->format() ) == ToLinearVulkanFormat( pCopy0->format() ),
                 .bSrcAlpha          = pLayer0 && pLayer0->hasAlpha(),
-                .bDstAlpha          = DRMFormatHasAlpha( pRing0->drmFormat() ),
+                .bDstAlpha          = DRMFormatHasAlpha( pCopy0->drmFormat() ),
                 .bTransferSrc       = pTex && pTex->transferSrc() && pTex->externalImage(),
-                .bSdr               = pLayer0 && pFrameInfo->outputEncodingEOTF != EOTF_PQ &&
-                                      ( pLayer0->colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB || pLayer0->colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU ),
+                .bOutputPq          = pFrameInfo->outputEncodingEOTF == EOTF_PQ,
+                // LINEAR is an 8888 buffer sampled through its sRGB view: the composite then treats it as SRGB.
+                .bSdrContent        = pLayer0 && ( pLayer0->colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_LINEAR ||
+                                      pLayer0->colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB || pLayer0->colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU ),
+                .bCtm               = pLayer0 && pLayer0->ctm != nullptr,
             };
-            choice = ags_cross_gpu::choose_path( facts );
+            choice = m_CrossGpuCopyGate.gate( ags_cross_gpu::choose_path( facts ) );
+            static const bool s_bDebug = getenv( "AGS_STREAMSCOPE_CROSS_GPU_DEBUG" ) != nullptr;
+            if ( s_bDebug )
+            {
+                static uint32_t s_uDebug = 0;
+                if ( s_uDebug++ % 120 == 0 )
+                    xdg_log.infof( "cross-GPU debug: reason %s tex fmt %d copy ring fmt %d composite ring fmt %d tex %ux%u ring %ux%u srcAlpha %d dstAlpha %d transferSrc %d external %d colorspace %d pq %d ctm %d layers %u",
+                        choice.pszReason, pTex ? int( pTex->format() ) : -1, int( pCopy0->format() ), int( compositeRing[0]->format() ), facts.uTexWidth, facts.uTexHeight, facts.uOutWidth, facts.uOutHeight,
+                        facts.bSrcAlpha, facts.bDstAlpha, pTex ? pTex->transferSrc() : 0, pTex ? pTex->externalImage() : 0, pLayer0 ? int( pLayer0->colorspace ) : -1, facts.bOutputPq, facts.bCtm, facts.uLayerCount );
+            }
 
             // Composites written straight into a linear output image skip the ring.
             gamescope::Rc<CVulkanTexture> pLastOutput = vulkan_get_last_output_image( false, false );
             const bool bLinearOutput = pLastOutput && pLastOutput->GetBackendFb() != nullptr;
-            if ( choice.ePath == ags_cross_gpu::Path::Copy || !bLinearOutput )
+            const bool bCopy = choice.ePath == ags_cross_gpu::Path::Copy;
+            std::vector<OwningRc<CVulkanTexture>> &ring = bCopy ? copyRing : compositeRing;
+            // Slots of the ring in use; a copy ring of its own has the second half.
+            const uint32_t uSlotBase = bCopy && bOwnCopyRing ? k_uCrossGpuRing : 0;
+            if ( bCopy || !bLinearOutput )
             {
                 const uint64_t ulCompleted = vulkan_cross_gpu_completed();
                 std::array<ags_cross_gpu::Slot, k_uCrossGpuRing> slots{};
                 for ( uint32_t i = 0; i < k_uCrossGpuRing; i++ )
                 {
-                    CrossGpuSlot_t &slot = m_CrossGpuSlots[ i ];
+                    CrossGpuSlot_t &slot = m_CrossGpuSlots[ uSlotBase + i ];
                     // A remade ring (resize) starts over; release timelines carry on.
                     if ( slot.pImage != ring[ i ].get() )
                     {
@@ -1798,10 +1820,10 @@ namespace gamescope
                     }
                     // Never write one our own copy is still writing.
                     if ( slots[ *oSlot ].bGpuBusy )
-                        vulkan_cross_gpu_wait( m_CrossGpuSlots[ *oSlot ].ulCopyPoint, ~0ull );
+                        vulkan_cross_gpu_wait( m_CrossGpuSlots[ uSlotBase + *oSlot ].ulCopyPoint, ~0ull );
                 }
                 m_uCrossGpuNoSlot = 0;
-                frame.oSlot = oSlot;
+                frame.oSlot = uSlotBase + *oSlot;
             }
 
             frame.uFrame = vulkan_cross_gpu_begin_frame();
@@ -1809,7 +1831,7 @@ namespace gamescope
             if ( choice.ePath == ags_cross_gpu::Path::Copy )
             {
                 frame.pSrc = pLayer0->tex;
-                frame.pImage = ring[ *frame.oSlot ];
+                frame.pImage = ring[ *frame.oSlot - uSlotBase ];
                 // The same pixels the composite would write (SDR only), so the same description.
                 frame.eColorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
                 oSubmit = vulkan_cross_gpu_submit( frame.uFrame, frame.pSrc, frame.pImage, std::nullopt, m_bCrossGpuSyncobj );
@@ -1828,7 +1850,7 @@ namespace gamescope
                 if ( frame.oSlot )
                 {
                     frame.pSrc = pOutput;
-                    frame.pImage = ring[ *frame.oSlot ];
+                    frame.pImage = ring[ *frame.oSlot - uSlotBase ];
                     oSubmit = vulkan_cross_gpu_submit( frame.uFrame, frame.pSrc, frame.pImage, oCompositeSeq, m_bCrossGpuSyncobj );
                 }
                 else
@@ -3484,6 +3506,17 @@ namespace gamescope
     {
         auto iter = m_DmabufFeedback.main.find( uDrmFormat );
         return iter != m_DmabufFeedback.main.end() && Algorithm::Contains( iter->second, DRM_FORMAT_MOD_LINEAR );
+    }
+
+    uint32_t CWaylandBackend::GetCrossGpuCopyFormat() const
+    {
+        // Opaque only: a copy must not turn the game's X byte into alpha.
+        for ( uint32_t uFormat : { DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888 } )
+        {
+            if ( m_bCrossGpu && MainDeviceSupportsLinear( uFormat ) )
+                return uFormat;
+        }
+        return DRM_FORMAT_INVALID;
     }
 
     bool CWaylandBackend::MainDeviceTakesLinearOutput() const
