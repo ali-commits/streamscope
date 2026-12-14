@@ -233,6 +233,12 @@ namespace gamescope
 
         void CommitLibDecor( libdecor_configuration *pConfiguration );
         void RequestDecorCommit() { m_bNeedsDecorCommit = true; }
+        // Not fullscreen, maximized or tiled: the host leaves the size to us.
+        bool IsFloating() const
+        {
+            return !( m_eWindowState & ( LIBDECOR_WINDOW_STATE_FULLSCREEN | LIBDECOR_WINDOW_STATE_MAXIMIZED |
+                LIBDECOR_WINDOW_STATE_TILED_LEFT | LIBDECOR_WINDOW_STATE_TILED_RIGHT | LIBDECOR_WINDOW_STATE_TILED_TOP | LIBDECOR_WINDOW_STATE_TILED_BOTTOM ) );
+        }
         void Commit();
 
         wl_surface *GetSurface() const { return m_pSurface; }
@@ -2043,10 +2049,11 @@ namespace gamescope
             m_oFollowSize.reset();
         m_bDesiredFullscreenState = !m_oFollowSize;
 
-        // Once the host window is windowed it takes the followed size; the configure that
-        // leaving fullscreen brings is handled in LibDecor_Frame_Configure.
+        // Once the host window is floating it takes the followed size; the configure that
+        // leaving fullscreen brings is handled in LibDecor_Frame_Configure. A maximized or tiled
+        // window keeps its configured size (xdg-shell requires it), the game drawn 1:1 inside.
         auto oSize = FollowPhysicalSize( m_Planes[0].GetScale() );
-        if ( oSize && !g_bFullscreen && m_bVisible &&
+        if ( oSize && !g_bFullscreen && m_bVisible && m_Planes[0].IsFloating() &&
              ( oSize->first != g_nOutputWidth || oSize->second != g_nOutputHeight ) )
         {
             xdg_log.infof( "Follow window: %ux%u", oSize->first, oSize->second );
@@ -2580,9 +2587,7 @@ namespace gamescope
         g_nOutputHeight = WaylandScaleToPhysical( nHeight, uScale );
 
         // A floating window keeps the followed game window's size whatever the host suggests.
-        constexpr uint32_t uSizedStates = LIBDECOR_WINDOW_STATE_FULLSCREEN | LIBDECOR_WINDOW_STATE_MAXIMIZED |
-            LIBDECOR_WINDOW_STATE_TILED_LEFT | LIBDECOR_WINDOW_STATE_TILED_RIGHT | LIBDECOR_WINDOW_STATE_TILED_TOP | LIBDECOR_WINDOW_STATE_TILED_BOTTOM;
-        if ( !m_pParent && !( m_eWindowState & uSizedStates ) )
+        if ( !m_pParent && IsFloating() )
         {
             if ( auto oSize = m_pConnector->FollowPhysicalSize( uScale ) )
             {

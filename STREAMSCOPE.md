@@ -50,8 +50,8 @@ or any other value keeps the behaviour exactly as before.
   closes just before the game opens does not flash. No focused window, or one under 64 pixels
   on a side (Wine's hidden helpers), keeps the current state. Nothing changes until the first
   window is seen, so the start state (`-f` or not) holds until then.
-- While windowed the host's suggested size for a floating window is ignored (maximized and
-  tiled states are obeyed). The pointer maps 1:1 through the same focused-window transform as
+- While windowed the host's suggested size for a floating window is ignored. Maximized and
+  tiled states keep the size the host gives them, with the game window drawn 1:1, centred. The pointer maps 1:1 through the same focused-window transform as
   before. The output images and cross-GPU rings are remade for the new size as on any resize,
   and a cross-GPU frame is still copied when the window is exactly the output size, else
   composited.
