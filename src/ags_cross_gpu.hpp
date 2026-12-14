@@ -44,6 +44,7 @@ namespace ags_cross_gpu
 		CompositeTarget eComposite = CompositeTarget::DeviceThenCopy;
 		Sync eSync = Sync::Auto;
 		bool bStats = true;
+		bool bSharedRing = true; // one ring, a second wl_buffer per image for copies
 	};
 
 	inline bool is( const char *pszValue, const char *pszWant )
@@ -69,6 +70,8 @@ namespace ags_cross_gpu
 			s.eSync = Sync::Block;
 		if ( is( getEnv( "AGS_STREAMSCOPE_CROSS_GPU_STATS" ), "0" ) )
 			s.bStats = false;
+		if ( is( getEnv( "AGS_STREAMSCOPE_CROSS_GPU_SHARED_RING" ), "0" ) )
+			s.bSharedRing = false;
 		return s;
 	}
 
@@ -165,6 +168,20 @@ namespace ags_cross_gpu
 			return choice;
 		}
 	};
+
+	// Copies share the composite ring when the two formats differ but have the same size per pixel:
+	// a copy is then a bit-exact vkCmdCopyImage into the ring image (same 32-bit compatibility class,
+	// one row pitch), shown through a second wl_buffer in the copy format over the same dmabuf.
+	inline bool share_ring( bool bSwitch, bool bCopyFormatValid, bool bFormatsDiffer, bool bBoth32bpp )
+	{
+		return bSwitch && bCopyFormatValid && bFormatsDiffer && bBoth32bpp;
+	}
+
+	// Without explicit sync an image is held while the host holds either of its buffers.
+	inline bool slot_held( bool bSyncobj, bool bReleasePending, bool bFbHeld, bool bCopyFbHeld )
+	{
+		return bSyncobj ? bReleasePending : ( bFbHeld || bCopyFbHeld );
+	}
 
 	// One linear image of the ring.
 	struct Slot

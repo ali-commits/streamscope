@@ -39,6 +39,11 @@ int main()
 
 		Switches s = read_switches( Get );
 		assert( s.bCopy && s.bTransferQueue && s.bStats );
+		assert( s.bSharedRing );
+		env = { { "AGS_STREAMSCOPE_CROSS_GPU_SHARED_RING", "0" } };
+		assert( !read_switches( Get ).bSharedRing );
+		env = {};
+		s = read_switches( Get );
 		assert( s.eComposite == CompositeTarget::DeviceThenCopy && s.eSync == Sync::Auto );
 
 		env = { { "AGS_STREAMSCOPE_CROSS_GPU_COPY", "0" }, { "AGS_STREAMSCOPE_CROSS_GPU_QUEUE", "general" },
@@ -209,4 +214,17 @@ int main()
 	}
 
 	return 0;
+	// The copy shares the composite ring when both formats are 32 bpp and differ.
+	assert( share_ring( true, true, true, true ) );
+	assert( !share_ring( false, true, true, true ) );  // switched off
+	assert( !share_ring( true, false, true, true ) );  // no LINEAR 8-bit copy format offered
+	assert( !share_ring( true, true, false, true ) );  // same format: one ring anyway
+	assert( !share_ring( true, true, true, false ) );  // a 64 bpp output format
+
+	// Explicit sync decides by release point; otherwise either buffer of the image holds it.
+	assert( slot_held( true, true, false, false ) );
+	assert( !slot_held( true, false, true, true ) );
+	assert( slot_held( false, false, false, true ) );
+	assert( slot_held( false, false, true, false ) );
+	assert( !slot_held( false, true, false, false ) );
 }

@@ -2916,6 +2916,7 @@ CVulkanTexture::~CVulkanTexture( void )
 		m_linearView = VK_NULL_HANDLE;
 	}
 
+	m_pCopyBackendFb = nullptr;
 	if ( m_pBackendFb != nullptr )
 		m_pBackendFb = nullptr;
 
@@ -3630,9 +3631,31 @@ static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
 		}
 
 		// Composites keep the (10-bit) output format; a game buffer's copy needs its own 8-bit format to keep every bit.
+		// Same size per pixel: the ring images double as the copy images, shown through a second buffer.
 		const uint32_t uCopyFormat = GetBackend()->GetCrossGpuCopyFormat();
-		if ( uCopyFormat != DRM_FORMAT_INVALID && uCopyFormat != uDRMFormat )
+		pOutput->uCrossGpuCopyFormat = uDRMFormat;
+		bool bShared = ags_cross_gpu::share_ring( ags_cross_gpu::switches().bSharedRing, uCopyFormat != DRM_FORMAT_INVALID,
+			uCopyFormat != uDRMFormat, DRMFormatGetBPP( uDRMFormat ) == 4 && DRMFormatGetBPP( uCopyFormat ) == 4 );
+		for ( auto &pImage : pOutput->presentImages )
 		{
+			if ( !bShared )
+				break;
+			wlr_dmabuf_attributes attrs = pImage->dmabuf(); // the fb dups the fds
+			attrs.format = uCopyFormat;
+			// shortcut: across GPUs the host import happens at the first commit, so a host that refuses the
+			// copy format is not caught here; AGS_STREAMSCOPE_CROSS_GPU_SHARED_RING=0 is the way back.
+			pImage->SetCopyBackendFb( GetBackend()->ImportDmabufToBackend( &attrs ) );
+		}
+		if ( bShared )
+			pOutput->uCrossGpuCopyFormat = uCopyFormat;
+		else
+		{
+			for ( auto &pImage : pOutput->presentImages )
+				pImage->SetCopyBackendFb( nullptr );
+		}
+		if ( !bShared && uCopyFormat != DRM_FORMAT_INVALID && uCopyFormat != uDRMFormat )
+		{
+			pOutput->uCrossGpuCopyFormat = uCopyFormat;
 			pOutput->copyImages.resize( 3 );
 			for ( auto &pImage : pOutput->copyImages )
 			{
@@ -3644,7 +3667,8 @@ static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
 				}
 			}
 		}
-		vk_log.infof( "Cross-GPU rings: composite 0x%08x, copy 0x%08x", uDRMFormat, pOutput->copyImages.empty() ? uDRMFormat : uCopyFormat );
+		vk_log.infof( "Cross-GPU rings: composite 0x%08x, copy 0x%08x (%s)", uDRMFormat, pOutput->uCrossGpuCopyFormat,
+			bShared ? "shared ring" : pOutput->copyImages.empty() ? "same ring" : "own ring" );
 	}
 
 	// Oh no.
@@ -5202,4 +5226,10 @@ std::vector<gamescope::OwningRc<CVulkanTexture>> &vulkan_cross_gpu_copy_ring()
 {
 	vulkan_ensure_output_images();
 	return g_output.copyImages;
+}
+
+uint32_t vulkan_cross_gpu_copy_format()
+{
+	vulkan_ensure_output_images();
+	return g_output.uCrossGpuCopyFormat;
 }

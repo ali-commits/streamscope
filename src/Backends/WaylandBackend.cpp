@@ -536,6 +536,7 @@ namespace gamescope
             gamescope::Rc<CVulkanTexture> pImage;  // what the host compositor reads
             GamescopeAppTextureColorspace eColorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
             bool bCommitted = false;
+            bool bCopyBuffer = false;              // shared ring: show pImage through its copy-format buffer
             uint64_t ulWakeupTime = 0;
         };
         struct CrossGpuSlot_t
@@ -1675,9 +1676,10 @@ namespace gamescope
 
         CWaylandFb *pFb = nullptr;
         std::optional<WaylandPlaneState> oState;
-        if ( m_bVisible && frame.pImage && frame.pImage->GetBackendFb() )
+        IBackendFb *pBaseFb = frame.pImage ? ( frame.bCopyBuffer ? frame.pImage->GetCopyBackendFb() : frame.pImage->GetBackendFb() ) : nullptr;
+        if ( m_bVisible && pBaseFb )
         {
-            pFb = static_cast<CWaylandFb *>( frame.pImage->GetBackendFb()->EnsureImported() );
+            pFb = static_cast<CWaylandFb *>( pBaseFb->EnsureImported() );
             if ( wl_buffer *pBuffer = pFb->GetHostBuffer() )
             {
                 oState = ClipPlane( WaylandPlaneState
@@ -1756,6 +1758,8 @@ namespace gamescope
                 return -EINVAL;
             }
             CVulkanTexture *pCopy0 = copyRing[0].get();
+            // A shared ring image has the composite format; copies are shown in this one.
+            const uint32_t uCopyFormat = vulkan_cross_gpu_copy_format();
 
             const FrameInfo_t::Layer_t *pLayer0 = pFrameInfo->layers.count() ? &pFrameInfo->layers.get( 0 ) : nullptr;
             CVulkanTexture *pTex = pLayer0 ? pLayer0->tex.get() : nullptr;
@@ -1772,9 +1776,9 @@ namespace gamescope
                 .bScaleOne          = pLayer0 && close_enough( pLayer0->scale.x, 1.0f ) && close_enough( pLayer0->scale.y, 1.0f ),
                 .bOffsetZero        = pLayer0 && close_enough( pLayer0->offset.x, 0.0f ) && close_enough( pLayer0->offset.y, 0.0f ),
                 .bOpacityOne        = pLayer0 && close_enough( pLayer0->opacity, 1.0f ),
-                .bSameFormat        = pTex && ToLinearVulkanFormat( pTex->format() ) == ToLinearVulkanFormat( pCopy0->format() ),
+                .bSameFormat        = pTex && ToLinearVulkanFormat( pTex->format() ) == ToLinearVulkanFormat( DRMFormatToVulkan( uCopyFormat, false ) ),
                 .bSrcAlpha          = pLayer0 && pLayer0->hasAlpha(),
-                .bDstAlpha          = DRMFormatHasAlpha( pCopy0->drmFormat() ),
+                .bDstAlpha          = DRMFormatHasAlpha( uCopyFormat ),
                 .bTransferSrc       = pTex && pTex->transferSrc() && pTex->externalImage(),
                 .bOutputPq          = pFrameInfo->outputEncodingEOTF == EOTF_PQ,
                 // LINEAR is an 8888 buffer sampled through its sRGB view: the composite then treats it as SRGB.
@@ -1789,7 +1793,7 @@ namespace gamescope
                 static uint32_t s_uDebug = 0;
                 if ( s_uDebug++ % 120 == 0 )
                     xdg_log.infof( "cross-GPU debug: reason %s tex fmt %d copy ring fmt %d composite ring fmt %d tex %ux%u ring %ux%u srcAlpha %d dstAlpha %d transferSrc %d external %d colorspace %d pq %d ctm %d layers %u",
-                        choice.pszReason, pTex ? int( pTex->format() ) : -1, int( pCopy0->format() ), int( compositeRing[0]->format() ), facts.uTexWidth, facts.uTexHeight, facts.uOutWidth, facts.uOutHeight,
+                        choice.pszReason, pTex ? int( pTex->format() ) : -1, int( DRMFormatToVulkan( uCopyFormat, false ) ), int( compositeRing[0]->format() ), facts.uTexWidth, facts.uTexHeight, facts.uOutWidth, facts.uOutHeight,
                         facts.bSrcAlpha, facts.bDstAlpha, pTex ? pTex->transferSrc() : 0, pTex ? pTex->externalImage() : 0, pLayer0 ? int( pLayer0->colorspace ) : -1, facts.bOutputPq, facts.bCtm, facts.uLayerCount );
             }
 
@@ -1815,7 +1819,9 @@ namespace gamescope
                         slot.ulCopyPoint = 0;
                     }
                     CWaylandFb *pFb = static_cast<CWaylandFb *>( ring[ i ]->GetBackendFb() );
-                    slots[ i ].bHostHolds = m_bCrossGpuSyncobj ? !ReleasePointSignalled( slot ) : ( pFb && pFb->HostHolds() );
+                    CWaylandFb *pCopyFb = static_cast<CWaylandFb *>( ring[ i ]->GetCopyBackendFb() );
+                    slots[ i ].bHostHolds = ags_cross_gpu::slot_held( m_bCrossGpuSyncobj, m_bCrossGpuSyncobj && !ReleasePointSignalled( slot ),
+                        pFb && pFb->HostHolds(), pCopyFb && pCopyFb->HostHolds() );
                     slots[ i ].bGpuBusy = slot.ulCopyPoint > ulCompleted;
                     slots[ i ].ulLastUse = slot.ulLastUse;
                 }
@@ -1853,6 +1859,7 @@ namespace gamescope
             {
                 frame.pSrc = pLayer0->tex;
                 frame.pImage = ring[ *frame.oSlot - uSlotBase ];
+                frame.bCopyBuffer = !bOwnCopyRing && frame.pImage->GetCopyBackendFb() != nullptr;
                 // The same pixels the composite would write (SDR only), so the same description.
                 frame.eColorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
                 oSubmit = vulkan_cross_gpu_submit( frame.uFrame, frame.pSrc, frame.pImage, std::nullopt, m_bCrossGpuSyncobj );

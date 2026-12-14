@@ -185,6 +185,9 @@ public:
 	inline uint32_t contentHeight() {return m_contentHeight; }
 	inline uint32_t rowPitch() { return m_unRowPitch; }
 	inline gamescope::IBackendFb* GetBackendFb() { return m_pBackendFb.get(); }
+	// Cross-GPU shared ring: the same image as a buffer in the copy format, or null.
+	inline gamescope::IBackendFb* GetCopyBackendFb() { return m_pCopyBackendFb.get(); }
+	inline void SetCopyBackendFb( gamescope::OwningRc<gamescope::IBackendFb> pFb ) { m_pCopyBackendFb = std::move( pFb ); }
 	inline uint8_t *mappedData() { return m_pMappedData; }
 	inline VkFormat format() const { return m_format; }
 	inline bool transferSrc() const { return m_bTransferSrc; }
@@ -249,6 +252,7 @@ private:
 	
 	// If this texture owns the backend Fb (ie. it's an internal texture)
 	gamescope::OwningRc<gamescope::IBackendFb> m_pBackendFb;
+	gamescope::OwningRc<gamescope::IBackendFb> m_pCopyBackendFb;
 
 	uint8_t *m_pMappedData = nullptr;
 
@@ -514,6 +518,8 @@ std::optional<uint64_t> vulkan_cross_gpu_gpu_ns( uint32_t uFrame );
 std::vector<gamescope::OwningRc<CVulkanTexture>> &vulkan_cross_gpu_ring();
 // The ring for copies of a game buffer; empty when copies use vulkan_cross_gpu_ring().
 std::vector<gamescope::OwningRc<CVulkanTexture>> &vulkan_cross_gpu_copy_ring();
+// The DRM format copies are shown in (the copy ring's, the shared copy buffers', or the output's).
+uint32_t vulkan_cross_gpu_copy_format();
 bool vulkan_supports_modifiers(void);
 
 gamescope::Rc<CVulkanTexture> vulkan_create_1d_lut(uint32_t size);
@@ -630,8 +636,10 @@ struct VulkanOutput_t
 	// Cross-GPU only: the linear images the other GPU reads.
 	std::vector<gamescope::OwningRc<CVulkanTexture>> presentImages;
 	// Cross-GPU only: the 8-bit linear images game buffers are copied into, when presentImages
-	// have another format; empty means copies use presentImages.
+	// have another format and cannot share (ags_cross_gpu::share_ring); empty means copies use presentImages.
 	std::vector<gamescope::OwningRc<CVulkanTexture>> copyImages;
+	// Cross-GPU only: the DRM format a copy is shown in.
+	uint32_t uCrossGpuCopyFormat = 0;
 	gamescope::OwningRc<CVulkanTexture> temporaryHackyBlankImage;
 
 	uint32_t uOutputFormat = DRM_FORMAT_INVALID;
