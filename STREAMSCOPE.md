@@ -47,18 +47,20 @@ Each frame takes one of two paths:
   with nothing Streamscope would composite on one GPU either (no overlay, cursor layer,
   upscaler, blur, fade, colour slider, ReShade, rotation). The game's buffer is copied as
   is into a ring image with `vkCmdCopyImage` on a transfer-only queue family (the copy
-  engine) when the device has one, else on the composite queue. The pixels are the
+  engine; video and optical flow families that also list transfer do not count) when the
+  device has one, else on the composite queue. The pixels are the
   game's own, as in its own window.
 - **Composite**: everything else. Streamscope composites into device memory, then one
   copy on the same copy queue puts it into a ring image. Optionally the shaders write
-  linear host images directly instead.
+  linear host images directly instead; those are Streamscope's own three output images,
+  presented with no release tracking and no explicit sync (for measurement only).
 
 The present never waits for the GPU. With `wp_linux_drm_syncobj_manager_v1` the commit
 goes out at once with an acquire point (the copy's sync_file in a DRM timeline syncobj,
 on the Vulkan device's render node or, without timeline support there, the host's) and a
 release point on a timeline per ring image. Without it a waiter thread watches the copy's
 timeline and wakes the main loop, which commits. Either way at most one frame is in
-flight, a ring image is reused only after the host released it (its release point, or
+flight, a ring image (not a `COMPOSITE=linear` output image) is reused only after the host released it (its release point, or
 `wl_buffer.release`) and our copy into it finished, and when all three are busy the frame
 is shown at the next vblank instead (counted as dropped). Draw time for frame pacing runs
 until the image is complete, as before, and the vblank clock still comes from
@@ -68,7 +70,8 @@ Once a second a `xdg_backend` line reports the path (copy, composite or mixed an
 reason to composite), frames, dropped frames, waits at the start of a present for the
 previous frame, the mean and maximum GPU time of the present work (composite and copy,
 from timestamps; `n/a` without them) and the mean and maximum CPU time of the present
-call, the sync method and the copy queue.
+call, the sync method and the copy queue. If a sync_file export ever fails, the present
+waits for the GPU and signals the acquire point itself from then on (logged once).
 
 | Variable | Effect |
 | --- | --- |

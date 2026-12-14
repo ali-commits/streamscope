@@ -58,11 +58,20 @@ int main()
 
 	// The copy engine: a family with transfer and neither graphics nor compute.
 	{
-		const uint32_t nvidia[] = { k_uQueueGraphics | k_uQueueCompute | k_uQueueTransfer, k_uQueueTransfer, k_uQueueCompute | k_uQueueTransfer, 0x10 /* video */ };
+		const uint32_t nvidia[] = { k_uQueueGraphics | k_uQueueCompute | k_uQueueTransfer | k_uQueueSparse, k_uQueueTransfer | k_uQueueSparse,
+		                            k_uQueueCompute | k_uQueueTransfer | k_uQueueSparse, k_uQueueTransfer | k_uQueueSparse | 0x20 /* video decode */ };
 		assert( pick_transfer_family( nvidia ) == 1u );
+		// A video or optical flow family that lists transfer is another engine, even when it comes first.
+		const uint32_t videoFirst[] = { k_uQueueGraphics | k_uQueueCompute | k_uQueueTransfer, k_uQueueTransfer | 0x20 /* video decode */,
+		                                k_uQueueTransfer | 0x40 /* video encode */, k_uQueueTransfer | 0x100 /* optical flow */, k_uQueueTransfer };
+		assert( pick_transfer_family( videoFirst ) == 4u );
+		const uint32_t videoOnly[] = { k_uQueueGraphics | k_uQueueCompute | k_uQueueTransfer, k_uQueueTransfer | 0x20 };
+		assert( !pick_transfer_family( videoOnly ) );
+		const uint32_t protectedCopy[] = { k_uQueueGraphics | k_uQueueCompute | k_uQueueTransfer, k_uQueueTransfer | k_uQueueProtected };
+		assert( pick_transfer_family( protectedCopy ) == 1u );
 		const uint32_t intel[] = { k_uQueueGraphics | k_uQueueCompute | k_uQueueTransfer, k_uQueueCompute | k_uQueueTransfer };
 		assert( !pick_transfer_family( intel ) );
-		const uint32_t sparse[] = { k_uQueueGraphics | k_uQueueCompute | k_uQueueTransfer, k_uQueueTransfer | 0x8 /* sparse */ };
+		const uint32_t sparse[] = { k_uQueueGraphics | k_uQueueCompute | k_uQueueTransfer, k_uQueueTransfer | k_uQueueSparse };
 		assert( pick_transfer_family( sparse ) == 1u );
 		assert( !pick_transfer_family( {} ) );
 	}

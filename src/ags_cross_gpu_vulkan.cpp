@@ -48,6 +48,8 @@ namespace
 
 		// Binary, exportable as a sync_file: one export per submit resets it.
 		VkSemaphore exportSemaphore = VK_NULL_HANDLE;
+		// A failed export leaves it signalled, and signalling it again is invalid: stop using it.
+		bool bExportFailed = false;
 
 		// Four per frame: composite begin and end, copy begin and end.
 		VkQueryPool queries = VK_NULL_HANDLE;
@@ -369,7 +371,7 @@ std::optional<CrossGpuSubmit_t> vulkan_cross_gpu_submit( uint32_t uFrame, gamesc
 	const uint64_t ulWaitValue = oWaitCompositeSeq.value_or( 0 );
 	const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 
-	const bool bExport = bExportSyncFd && c.exportSemaphore;
+	const bool bExport = bExportSyncFd && c.exportSemaphore && !c.bExportFailed;
 	const std::array<VkSemaphore, 2> signalSemaphores = { c.timeline, c.exportSemaphore };
 	const std::array<uint64_t, 2> signalValues = { ulPoint, 0 };
 
@@ -415,8 +417,9 @@ std::optional<CrossGpuSubmit_t> vulkan_cross_gpu_submit( uint32_t uFrame, gamesc
 		};
 		if ( ( res = vk.GetSemaphoreFdKHR( g_device.device(), &fdInfo, &result.nSyncFd ) ) != VK_SUCCESS )
 		{
-			vk_errorf( res, "cross-GPU: vkGetSemaphoreFdKHR failed" );
+			vk_errorf( res, "cross-GPU: vkGetSemaphoreFdKHR failed; the present waits for the GPU from now on" );
 			result.nSyncFd = -1;
+			c.bExportFailed = true;
 		}
 	}
 	return result;

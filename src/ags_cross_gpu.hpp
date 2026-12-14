@@ -79,14 +79,15 @@ namespace ags_cross_gpu
 	}
 
 	// VkQueueFlagBits values, so this header needs no Vulkan headers.
-	constexpr uint32_t k_uQueueGraphics = 0x1, k_uQueueCompute = 0x2, k_uQueueTransfer = 0x4;
+	constexpr uint32_t k_uQueueGraphics = 0x1, k_uQueueCompute = 0x2, k_uQueueTransfer = 0x4, k_uQueueSparse = 0x8, k_uQueueProtected = 0x10;
 
-	// A family that only copies: the copy engine on GPUs that expose one.
+	// A family that only copies: the copy engine on GPUs that expose one. Video decode and
+	// encode or optical flow families may also list transfer, but they are other engines.
 	inline std::optional<uint32_t> pick_transfer_family( std::span<const uint32_t> queueFlags )
 	{
 		for ( uint32_t i = 0; i < queueFlags.size(); i++ )
 		{
-			if ( ( queueFlags[ i ] & k_uQueueTransfer ) && !( queueFlags[ i ] & ( k_uQueueGraphics | k_uQueueCompute ) ) )
+			if ( ( queueFlags[ i ] & k_uQueueTransfer ) && !( queueFlags[ i ] & ~( k_uQueueTransfer | k_uQueueSparse | k_uQueueProtected ) ) )
 				return i;
 		}
 		return std::nullopt;
