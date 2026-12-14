@@ -14,6 +14,7 @@
 #include "ags_identity.hpp"
 #include "ags_dmabuf_feedback.hpp"
 #include "ags_cross_gpu.hpp"
+#include "ags_follow_window.hpp"
 
 #include <cstring>
 #include <unordered_map>
@@ -231,6 +232,7 @@ namespace gamescope
         void Present( const FrameInfo_t::Layer_t *pLayer );
 
         void CommitLibDecor( libdecor_configuration *pConfiguration );
+        void RequestDecorCommit() { m_bNeedsDecorCommit = true; }
         void Commit();
 
         wl_surface *GetSurface() const { return m_pSurface; }
@@ -496,6 +498,10 @@ namespace gamescope
         virtual void SetTitle( std::shared_ptr<std::string> szTitle ) override;
         virtual void SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels ) override;
         virtual void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection ) override;
+        virtual bool SetFollowWindow( uint32_t uWidth, uint32_t uHeight ) override;
+
+        // The physical host window size that shows the followed X window 1:1, if it is windowed. Main thread.
+        std::optional<std::pair<uint32_t, uint32_t>> FollowPhysicalSize( uint32_t uScale ) const;
 
         // Cross-GPU: commits the frame whose GPU work finished, and releases what it held.
         // bBlock waits for it first. Main thread.
@@ -579,6 +585,8 @@ namespace gamescope
         CWaylandPlane m_Planes[k_nMaxLayers + 1];
         bool m_bVisible = true;
         std::atomic<bool> m_bDesiredFullscreenState = { false };
+        // AGS_STREAMSCOPE_FOLLOW_WINDOW: the X window size to show windowed, none for fullscreen.
+        std::optional<ags_follow::Size> m_oFollowSize;
 
         bool m_bHostCompositorIsCurrentlyVRR = false;
     };
@@ -1276,6 +1284,13 @@ namespace gamescope
         CWaylandBackend *pBackend = dynamic_cast<CWaylandBackend *>( ::GetBackend() );
         if ( !pBackend || !pBackend->GetCurrentConnector() )
             return;
+
+        // Following the game window, its size decides.
+        if ( ags_follow::enabled() )
+        {
+            xdg_log.infof( "fullscreen %d ignored: AGS_STREAMSCOPE_FOLLOW_WINDOW decides", int( bool( cvFullscreen ) ) );
+            return;
+        }
 
         static_cast<CWaylandConnector *>( pBackend->GetCurrentConnector() )->SetFullscreen( cvFullscreen );
         // Present applies the state, so make sure one comes even if the game is not drawing.
@@ -2013,6 +2028,36 @@ namespace gamescope
         m_bVisible = bVisible;
         force_repaint();
     }
+    std::optional<std::pair<uint32_t, uint32_t>> CWaylandConnector::FollowPhysicalSize( uint32_t uScale ) const
+    {
+        if ( !m_oFollowSize )
+            return std::nullopt;
+        return std::pair{ ags_follow::exact_physical( m_oFollowSize->width, uScale ), ags_follow::exact_physical( m_oFollowSize->height, uScale ) };
+    }
+
+    bool CWaylandConnector::SetFollowWindow( uint32_t uWidth, uint32_t uHeight )
+    {
+        if ( uWidth && uHeight )
+            m_oFollowSize = ags_follow::Size{ uWidth, uHeight };
+        else
+            m_oFollowSize.reset();
+        m_bDesiredFullscreenState = !m_oFollowSize;
+
+        // Once the host window is windowed it takes the followed size; the configure that
+        // leaving fullscreen brings is handled in LibDecor_Frame_Configure.
+        auto oSize = FollowPhysicalSize( m_Planes[0].GetScale() );
+        if ( oSize && !g_bFullscreen && m_bVisible &&
+             ( oSize->first != g_nOutputWidth || oSize->second != g_nOutputHeight ) )
+        {
+            xdg_log.infof( "Follow window: %ux%u", oSize->first, oSize->second );
+            g_nOutputWidth  = oSize->first;
+            g_nOutputHeight = oSize->second;
+            m_Planes[0].RequestDecorCommit();
+            force_repaint();
+        }
+        return true;
+    }
+
     void CWaylandConnector::SetTitle( std::shared_ptr<std::string> pAppTitle )
     {
         std::string szTitle = pAppTitle ? *pAppTitle : ags_identity::title();
@@ -2533,6 +2578,18 @@ namespace gamescope
         }
         g_nOutputWidth  = WaylandScaleToPhysical( nWidth, uScale );
         g_nOutputHeight = WaylandScaleToPhysical( nHeight, uScale );
+
+        // A floating window keeps the followed game window's size whatever the host suggests.
+        constexpr uint32_t uSizedStates = LIBDECOR_WINDOW_STATE_FULLSCREEN | LIBDECOR_WINDOW_STATE_MAXIMIZED |
+            LIBDECOR_WINDOW_STATE_TILED_LEFT | LIBDECOR_WINDOW_STATE_TILED_RIGHT | LIBDECOR_WINDOW_STATE_TILED_TOP | LIBDECOR_WINDOW_STATE_TILED_BOTTOM;
+        if ( !m_pParent && !( m_eWindowState & uSizedStates ) )
+        {
+            if ( auto oSize = m_pConnector->FollowPhysicalSize( uScale ) )
+            {
+                g_nOutputWidth  = oSize->first;
+                g_nOutputHeight = oSize->second;
+            }
+        }
 
         m_bUnmappedAwaitingConfigure = false;
 

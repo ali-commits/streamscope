@@ -272,6 +272,10 @@ namespace gamescope
         virtual void SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels ) = 0;
         virtual void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection ) = 0;
 
+        // AGS_STREAMSCOPE_FOLLOW_WINDOW: a windowed host window of this X window size (0x0 means
+        // fullscreen). Called every frame. Returns false when the backend cannot follow.
+        virtual bool SetFollowWindow( uint32_t uWidth, uint32_t uHeight ) { return false; }
+
         virtual bool ShouldPaintCursor() { return false; }
     };
 

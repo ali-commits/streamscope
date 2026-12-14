@@ -32,6 +32,33 @@ means the Streamscope defaults, exactly as before.
 | `AGS_STREAMSCOPE_ICON_THEME` | An icon theme folder (AGS passes `~/.local/share/icons`). The focused game window's own icon (the largest `_NET_WM_ICON` image) is saved as `hicolor/<size>x<size>/apps/<app_id>.png`, replacing the one before, and `hicolor` is touched so the shell reloads the themed icon the desktop entry names. For shells that ignore `xdg_toplevel_icon` (GNOME) and cache an icon given by path. AGS removes the file when the game ends |
 | `AGS_ONE_MODE` | Set: the game's Xwayland does not force XRandR emulation, so it offers only the session's game size (`-w`/`-h`) and a mode the game saved on another device is not valid. AGS sets it for local play, with Wine's fullscreen hack off, so a game renders at the screen's size and the picture and pointer map 1:1. Unset keeps upstream behaviour (streams keep the emulated modes for Follow the game) |
 
+## Follow the game window
+
+`AGS_STREAMSCOPE_FOLLOW_WINDOW=1` (Wayland backend; AGS sets it for local play) makes the host
+window follow the focused X window of the game, for every game with no per-store rule. Unset
+or any other value keeps the behaviour exactly as before.
+
+- A focused window smaller than the X screen (`-w`/`-h`) by more than 1/32 on either axis,
+  and not asking for fullscreen (`_NET_WM_STATE_FULLSCREEN`), is not a full-screen game
+  window: the host window becomes a normal window of that window's size in physical pixels
+  (rounded up to the next size whose logical size at the host's fractional scale is whole, so
+  the host maps it pixel for pixel), and every window is drawn at scale 1, centred, with no
+  upscale. A game's launcher or loading window keeps its own small size and stays sharp.
+- A window that covers the screen, or asks for fullscreen, makes the host window fullscreen
+  at once, scaled as before.
+- Windowed and resized states must hold for 300 ms before they apply, so a launcher that
+  closes just before the game opens does not flash. No focused window, or one under 64 pixels
+  on a side (Wine's hidden helpers), keeps the current state. Nothing changes until the first
+  window is seen, so the start state (`-f` or not) holds until then.
+- While windowed the host's suggested size for a floating window is ignored (maximized and
+  tiled states are obeyed). The pointer maps 1:1 through the same focused-window transform as
+  before. The output images and cross-GPU rings are remade for the new size as on any resize,
+  and a cross-GPU frame is still copied when the window is exactly the output size, else
+  composited.
+- The `fullscreen` ConVar (`gamescopectl fullscreen 0|1`) is ignored with one log line; the
+  window size decides. Super+F is overridden on the next frame.
+- The window title and icon still follow the focused window, as before.
+
 ## Cross-GPU presentation
 
 The Wayland backend binds linux-dmabuf version 4 and compares the default feedback's

@@ -117,6 +117,7 @@ static const int g_nBaseCursorScale = 36;
 
 #include "ags_cursor.hpp"
 #include "ags_identity.hpp"
+#include "ags_follow_window.hpp"
 #if HAVE_PIPEWIRE
 #include "pipewire.hpp"
 #endif
@@ -1960,8 +1961,17 @@ window_is_fullscreen( steamcompmgr_win_t *w )
 	return w && ( window_is_steam( w ) || w->isFullscreen );
 }
 
+// AGS_STREAMSCOPE_FOLLOW_WINDOW: the host window is the focused window's own size, shown 1:1.
+static bool g_bAgsFollowOneToOne = false;
+
 void calc_scale_factor_scaler(GamescopeUpscaleScaler eScaler, float &out_scale_x, float &out_scale_y, float sourceWidth, float sourceHeight)
 {
+	if ( g_bAgsFollowOneToOne )
+	{
+		out_scale_x = out_scale_y = 1.0f;
+		return;
+	}
+
 	float XOutputRatio = currentOutputWidth / (float)g_nNestedWidth;
 	float YOutputRatio = currentOutputHeight / (float)g_nNestedHeight;
 	float outputScaleRatio = std::min(XOutputRatio, YOutputRatio);
@@ -11136,6 +11146,24 @@ steamcompmgr_main(int argc, char **argv)
 				const bool bRelativeMouseMode = bImageEmpty && bHasPointerConstraint && !bExcludedAppId;
 
 				pPaintFocus->GetNestedHints()->SetRelativeMouseMode( bRelativeMouseMode );
+			}
+
+			if ( ags_follow::enabled() && pPaintFocus->GetNestedHints() )
+			{
+				static ags_follow::Follower s_follower;
+				std::optional<ags_follow::Window> oWindow;
+				if ( steamcompmgr_win_t *w = pPaintFocus->focusWindow )
+					oWindow = ags_follow::Window{ uint32_t( w->GetGeometry().nWidth ), uint32_t( w->GetGeometry().nHeight ), window_is_fullscreen( w ) };
+				if ( s_follower.update( oWindow, g_nNestedWidth, g_nNestedHeight, get_time_in_nanos() ) )
+				{
+					xwm_log.infof( "Follow window: %s", s_follower.current ? "windowed" : "fullscreen" );
+					hasRepaint = true;
+				}
+				if ( s_follower.decided )
+				{
+					const ags_follow::Size size = s_follower.current.value_or( ags_follow::Size{ 0, 0 } );
+					g_bAgsFollowOneToOne = pPaintFocus->GetNestedHints()->SetFollowWindow( size.width, size.height ) && s_follower.current;
+				}
 			}
 
 			// HACK: Disable tearing if we have an overlay to avoid stutters right now
