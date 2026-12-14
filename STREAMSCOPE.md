@@ -122,6 +122,7 @@ waits for the GPU and signals the acquire point itself from then on (logged once
 | `AGS_STREAMSCOPE_CROSS_GPU_COMPOSITE` | `linear` has the shaders write linear host images, presented without a copy (the prototype; falls back when the device cannot); default `device` composites in device memory and copies |
 | `AGS_STREAMSCOPE_CROSS_GPU_SYNC` | `thread` never uses explicit sync; `block` waits for the GPU in the present call (the prototype); default `auto` uses linux-drm-syncobj when the host offers it (not with `COMPOSITE=linear`), else `thread` |
 | `AGS_STREAMSCOPE_CROSS_GPU_STATS` | `0` turns the once-a-second line off |
+| `AGS_STREAMSCOPE_CROSS_GPU_SHARED_RING` | `0` gives copies their own XRGB8888 ring again. Default: when the output format and the copy format are both 32 bpp, copies use the composite ring (3 images instead of 6, about 100 MB less at 4K): each image has a second wl_buffer in the copy format over the same dmabuf, and the copy is a bit-exact `vkCmdCopyImage` into it. Logged as `(shared ring)` on the `Cross-GPU rings:` line |
 
 ## Upstream candidates
 
