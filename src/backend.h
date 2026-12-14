@@ -343,6 +343,9 @@ namespace gamescope
 
         virtual bool UsesModifiers() const = 0;
         virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const = 0;
+        // The host compositor reads our output on another GPU: present only composited,
+        // linear output images, and never hand it client buffers.
+        virtual bool PresentsToOtherGpu() const { return false; }
 		inline bool SupportsFormat( uint32_t uDrmFormat ) const
 		{
 			return !this->GetSupportedModifiers( uDrmFormat ).empty();

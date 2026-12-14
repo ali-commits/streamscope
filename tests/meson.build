@@ -50,3 +50,6 @@ test('ags_cursor', ags_cursor_test)
 
 ags_identity_test = executable('ags_identity_test', 'test_ags_identity.cpp')
 test('ags_identity', ags_identity_test)
+
+ags_dmabuf_feedback_test = executable('ags_dmabuf_feedback_test', 'test_ags_dmabuf_feedback.cpp')
+test('ags_dmabuf_feedback', ags_dmabuf_feedback_test)

@@ -491,6 +491,7 @@ bool CVulkanDevice::createDevice()
 		}
 
 		dev_t renderDevId = makedev( drmProps.renderMajor, drmProps.renderMinor );
+		m_drmRenderDevId = renderDevId;
 		drmDevice *drmDev = nullptr;
 		if (drmGetDeviceFromDevId(renderDevId, 0, &drmDev) != 0) {
 			vk_log.errorf( "drmGetDeviceFromDevId() failed" );
@@ -2270,7 +2271,8 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 	// TODO(JoshA): Move this code to backend for making flippable image.
 	// Check bFlippable first: PipeWire capture buffers are allocated on the PipeWire thread,
 	// which can run before the backend exists (GetBackend() is still null at startup).
-	if ( flags.bFlippable && GetBackend()->UsesModifiers() && g_device.supportsModifiers() && !pDMA )
+	// Flippable + mappable (cross-GPU output) stays on plain linear tiling in host memory.
+	if ( flags.bFlippable && !flags.bMappable && GetBackend()->UsesModifiers() && g_device.supportsModifiers() && !pDMA )
 	{
 		assert( drmFormat != DRM_FORMAT_INVALID );
 
@@ -2345,6 +2347,16 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 		imageInfo.tiling = tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
 	}
 
+	if ( flags.bFlippable && flags.bMappable )
+	{
+		// Cross-GPU output: exported as a dma-buf, so say so at creation.
+		externalImageCreateInfo = {
+			.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+			.pNext = std::exchange(imageInfo.pNext, &externalImageCreateInfo),
+			.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+		};
+	}
+
 	if ( flags.bTransferSrc && tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT )
 	{
 		VkFormatProperties formatProps = {};
@@ -2404,10 +2416,20 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 	VkMemoryRequirements memRequirements;
 	g_device.vk.GetImageMemoryRequirements(g_device.device(), m_vkImage, &memRequirements);
 
+	int32_t nMemoryType = g_device.findMemoryType(properties, memRequirements.memoryTypeBits);
+	if ( nMemoryType < 0 && flags.bFlippable && flags.bMappable )
+	{
+		// Cross-GPU output: the driver keeps exportable images out of host memory, so let it place them.
+		vk_log.infof( "no host-visible memory for an exportable linear output image, using device memory" );
+		nMemoryType = g_device.findMemoryType(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memRequirements.memoryTypeBits);
+		if ( nMemoryType < 0 )
+			nMemoryType = g_device.findMemoryType(0, memRequirements.memoryTypeBits);
+	}
+
 	VkMemoryAllocateInfo allocInfo = {
 		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
 		.allocationSize = memRequirements.size,
-		.memoryTypeIndex = uint32_t(g_device.findMemoryType(properties, memRequirements.memoryTypeBits)),
+		.memoryTypeIndex = uint32_t(nMemoryType),
 	};
 
 	m_size = allocInfo.allocationSize;
@@ -2620,7 +2642,8 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 			g_device.vk.GetImageSubresourceLayout( g_device.device(), m_vkImage, &subresource, &subresourceLayout );
 
 			dmabuf.n_planes = 1;
-			dmabuf.modifier = DRM_FORMAT_MOD_INVALID;
+			// Cross-GPU output says LINEAR outright: another driver cannot guess an implicit layout.
+			dmabuf.modifier = ( flags.bFlippable && flags.bMappable ) ? DRM_FORMAT_MOD_LINEAR : DRM_FORMAT_MOD_INVALID;
 			dmabuf.offset[0] = 0;
 			dmabuf.stride[0] = subresourceLayout.rowPitch;
 		}
@@ -3011,7 +3034,8 @@ bool vulkan_init_format(VkFormat format, uint32_t drmFormat)
 			// The deferred backend exposes all sample-able formats as supported modifiers.
 			if ( !g_bAllowDeferredBackend )
 			{
-				if ( GetBackend()->UsesModifiers() && !gamescope::Algorithm::Contains( GetBackend()->GetSupportedModifiers( drmFormat ), modifier ) )
+				// Across GPUs client buffers never reach the host compositor, so it does not limit them.
+				if ( GetBackend()->UsesModifiers() && !GetBackend()->PresentsToOtherGpu() && !gamescope::Algorithm::Contains( GetBackend()->GetSupportedModifiers( drmFormat ), modifier ) )
 					continue;
 			}
 
@@ -3024,7 +3048,7 @@ bool vulkan_init_format(VkFormat format, uint32_t drmFormat)
 	}
 	else
 	{
-		if ( GetBackend()->UsesModifiers() && !GetBackend()->SupportsInvalidModifier( drmFormat ) )
+		if ( GetBackend()->UsesModifiers() && !GetBackend()->PresentsToOtherGpu() && !GetBackend()->SupportsInvalidModifier( drmFormat ) )
 			return false;
 
 		wlr_drm_format_set_add( &sampledDRMFormats, drmFormat, DRM_FORMAT_MOD_INVALID );
@@ -3436,6 +3460,35 @@ bool vulkan_remake_swapchain( void )
 	return bRet;
 }
 
+// Whether this device can make a linear, dma-buf exportable image of the format with this usage.
+static bool vulkan_linear_export_supported( uint32_t uDRMFormat, VkImageUsageFlags usage )
+{
+	VkPhysicalDeviceExternalImageFormatInfo externalInfo = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+	};
+	VkPhysicalDeviceImageFormatInfo2 info = {
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+		.pNext = &externalInfo,
+		.format = DRMFormatToVulkan( uDRMFormat, false ),
+		.type = VK_IMAGE_TYPE_2D,
+		.tiling = VK_IMAGE_TILING_LINEAR,
+		.usage = usage,
+		// BInit adds the sRGB view the same way.
+		.flags = DRMFormatToVulkan( uDRMFormat, false ) != DRMFormatToVulkan( uDRMFormat, true ) ? VkImageCreateFlags( VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT ) : 0u,
+	};
+	VkExternalImageFormatProperties externalProps = {
+		.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+	};
+	VkImageFormatProperties2 props = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+		.pNext = &externalProps,
+	};
+	if ( g_device.vk.GetPhysicalDeviceImageFormatProperties2( g_device.physDev(), &info, &props ) != VK_SUCCESS )
+		return false;
+	return externalProps.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+}
+
 static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
 {
 	CVulkanTexture::createFlags outputImageflags;
@@ -3444,6 +3497,21 @@ static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
 	outputImageflags.bTransferSrc = true; // for screenshots
 	outputImageflags.bSampled = true; // for pipewire blits
 	outputImageflags.bOutputImage = true;
+
+	// Another GPU reads what we present: one linear image in host memory per frame, which
+	// that GPU samples without a migration. If the shaders cannot write a linear image,
+	// composite in device memory and copy into the linear one.
+	bool bCrossGpuCopy = false;
+	pOutput->presentImages.clear();
+	if ( GetBackend()->PresentsToOtherGpu() )
+	{
+		bCrossGpuCopy = !vulkan_linear_export_supported( pOutput->uOutputFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT );
+		if ( bCrossGpuCopy )
+			outputImageflags.bFlippable = false;
+		else
+			outputImageflags.bMappable = outputImageflags.bLinear = true;
+		vk_log.infof( "Cross-GPU output: %s", bCrossGpuCopy ? "composite in device memory, copy to a linear host image" : "composite straight into a linear host image" );
+	}
 
 	pOutput->outputImages.resize(3); // extra image for partial composition.
 	pOutput->outputImagesPartialOverlay.resize(3);
@@ -3485,6 +3553,26 @@ static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
 	{
 		vk_log.errorf( "failed to allocate buffer for KMS" );
 		return false;
+	}
+
+	if ( bCrossGpuCopy )
+	{
+		CVulkanTexture::createFlags presentFlags;
+		presentFlags.bFlippable = true;
+		presentFlags.bMappable = true;
+		presentFlags.bLinear = true;
+		presentFlags.bTransferDst = true;
+		presentFlags.bOutputImage = true;
+		pOutput->presentImages.resize( 3 );
+		for ( auto &pImage : pOutput->presentImages )
+		{
+			pImage = new CVulkanTexture();
+			if ( !pImage->BInit( uOutputWidth, uOutputHeight, 1u, uDRMFormat, presentFlags ) )
+			{
+				vk_log.errorf( "failed to allocate a linear cross-GPU present image" );
+				return false;
+			}
+		}
 	}
 
 	// Oh no.
@@ -3544,6 +3632,7 @@ static bool vulkan_ensure_output_images()
 	// A half-made set would pass the check above, so the next use tries again from nothing.
 	pOutput->outputImages.clear();
 	pOutput->outputImagesPartialOverlay.clear();
+	pOutput->presentImages.clear();
 	return false;
 }
 
@@ -3564,6 +3653,7 @@ bool vulkan_remake_output_images()
 	{
 		pOutput->outputImages.clear();
 		pOutput->outputImagesPartialOverlay.clear();
+		pOutput->presentImages.clear();
 		pOutput->temporaryHackyBlankImage = vulkan_create_debug_blank_texture();
 		return true;
 	}
@@ -4722,6 +4812,10 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 		}
 	}
 
+	// Cross-GPU copy mode: the other GPU reads the linear twin of this output image.
+	if ( !pOutputOverride && !partial && !g_output.presentImages.empty() )
+		cmdBuffer->copyImage( compositeImage, g_output.presentImages[ g_output.nOutImage ] );
+
 	if ( oTimingSlot )
 	{
 		// Keys are stable buffers so the accumulator can hash the pointer.
@@ -4834,6 +4928,23 @@ gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool d
 
 
 	return g_output.outputImages[ nOutImage ];
+}
+
+gamescope::Rc<CVulkanTexture> vulkan_get_last_present_image()
+{
+	if ( g_output.presentImages.empty() )
+		return vulkan_get_last_output_image( false, false );
+	return g_output.presentImages[ ( g_output.nOutImage + 2 ) % 3 ];
+}
+
+std::vector<dev_t> vulkan_dev_ids()
+{
+	std::vector<dev_t> ids;
+	if ( g_device.hasDrmPrimaryDevId() )
+		ids.push_back( g_device.primaryDevId() );
+	if ( g_device.drmRenderFd() >= 0 )
+		ids.push_back( g_device.renderDevId() );
+	return ids;
 }
 
 bool vulkan_primary_dev_id(dev_t *id)

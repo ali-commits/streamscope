@@ -484,6 +484,8 @@ bool vulkan_remake_output_images( void );
 bool acquire_next_image( void );
 
 bool vulkan_primary_dev_id(dev_t *id);
+std::vector<dev_t> vulkan_dev_ids();
+gamescope::Rc<CVulkanTexture> vulkan_get_last_present_image();
 bool vulkan_supports_modifiers(void);
 
 gamescope::Rc<CVulkanTexture> vulkan_create_1d_lut(uint32_t size);
@@ -597,6 +599,8 @@ struct VulkanOutput_t
 	uint32_t nOutImage; // swapchain index in nested mode, or ping/pong between two RTs
 	std::vector<gamescope::OwningRc<CVulkanTexture>> outputImages;
 	std::vector<gamescope::OwningRc<CVulkanTexture>> outputImagesPartialOverlay;
+	// Cross-GPU copy mode only: linear images the other GPU reads, one per output image.
+	std::vector<gamescope::OwningRc<CVulkanTexture>> presentImages;
 	gamescope::OwningRc<CVulkanTexture> temporaryHackyBlankImage;
 
 	uint32_t uOutputFormat = DRM_FORMAT_INVALID;
@@ -872,6 +876,7 @@ public:
 	inline bool supportsModifiers() {return m_bSupportsModifiers;}
 	inline bool hasDrmPrimaryDevId() {return m_bHasDrmPrimaryDevId;}
 	inline dev_t primaryDevId() {return m_drmPrimaryDevId;}
+	inline dev_t renderDevId() {return m_drmRenderDevId;}
 	inline bool supportsFp16() {return m_bSupportsFp16;}
 	inline std::vector<VkExtensionProperties>& supportedExtensions() {return m_supportedExts;}
 
@@ -933,6 +938,7 @@ protected:
 
 	int m_drmRendererFd = -1;
 	dev_t m_drmPrimaryDevId = 0;
+	dev_t m_drmRenderDevId = 0;
 
 	bool m_bSupportsFp16 = false;
 	uint32_t m_uVendorID = 0;

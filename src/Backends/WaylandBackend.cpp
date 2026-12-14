@@ -12,12 +12,15 @@
 #include "waitable.h"
 #include "Utils/TempFiles.h"
 #include "ags_identity.hpp"
+#include "ags_dmabuf_feedback.hpp"
 
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 #include <csignal>
 #include <sys/mman.h>
+#include <sys/sysmacros.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <linux/input-event-codes.h>
 #include <xkbcommon/xkbcommon.h>
@@ -494,7 +497,11 @@ namespace gamescope
     {
     public:
         CWaylandFb( CWaylandBackend *pBackend, wl_buffer *pHostBuffer );
+        // Cross-GPU: keep the dma-buf and give it to the host compositor only when presented.
+        CWaylandFb( CWaylandBackend *pBackend, const wlr_dmabuf_attributes &dmabuf );
         ~CWaylandFb();
+
+        IBackendFb *EnsureImported() override;
 
         void OnCompositorAcquire();
         void OnCompositorRelease();
@@ -510,6 +517,7 @@ namespace gamescope
         wl_buffer *m_pHostBuffer = nullptr;
         wlr_buffer *m_pClientBuffer = nullptr;
         bool m_bCompositorAcquired = false;
+        std::optional<wlr_dmabuf_attributes> m_oPendingDmabuf;
     };
     const wl_buffer_listener CWaylandFb::s_BufferListener =
     {
@@ -692,6 +700,9 @@ namespace gamescope
         virtual OwningRc<IBackendFb> ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf ) override;
         virtual bool UsesModifiers() const override;
         virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const override;
+        virtual bool PresentsToOtherGpu() const override { return m_bCrossGpu; }
+
+        wl_buffer *CreateHostBuffer( wlr_dmabuf_attributes *pDmaBuf );
 
         virtual IBackendConnector *GetCurrentConnector() override;
         virtual IBackendConnector *GetConnector( GamescopeScreenType eScreenType ) override;
@@ -771,6 +782,19 @@ namespace gamescope
         static const wl_registry_listener s_RegistryListener;
 
         void Wayland_Modifier( zwp_linux_dmabuf_v1 *pDmabuf, uint32_t uFormat, uint32_t uModifierHi, uint32_t uModifierLo );
+
+        void Wayland_DmabufFeedback_Done( zwp_linux_dmabuf_feedback_v1 *pFeedback );
+        void Wayland_DmabufFeedback_FormatTable( zwp_linux_dmabuf_feedback_v1 *pFeedback, int32_t nFd, uint32_t uSize );
+        void Wayland_DmabufFeedback_MainDevice( zwp_linux_dmabuf_feedback_v1 *pFeedback, wl_array *pDevice );
+        void Wayland_DmabufFeedback_TrancheDone( zwp_linux_dmabuf_feedback_v1 *pFeedback );
+        void Wayland_DmabufFeedback_TrancheTargetDevice( zwp_linux_dmabuf_feedback_v1 *pFeedback, wl_array *pDevice );
+        void Wayland_DmabufFeedback_TrancheFormats( zwp_linux_dmabuf_feedback_v1 *pFeedback, wl_array *pIndices );
+        void Wayland_DmabufFeedback_TrancheFlags( zwp_linux_dmabuf_feedback_v1 *pFeedback, uint32_t uFlags );
+        static const zwp_linux_dmabuf_feedback_v1_listener s_DmabufFeedbackListener;
+
+        // Formats the host compositor's main device itself can read.
+        bool MainDeviceSupportsLinear( uint32_t uDrmFormat ) const;
+        bool MainDeviceTakesLinearOutput() const;
 
         void Wayland_Output_Geometry( wl_output *pOutput, int32_t nX, int32_t nY, int32_t nPhysicalWidth, int32_t nPhysicalHeight, int32_t nSubpixel, const char *pMake, const char *pModel, int32_t nTransform );
         void Wayland_Output_Mode( wl_output *pOutput, uint32_t uFlags, int32_t nWidth, int32_t nHeight, int32_t nRefresh );
@@ -870,6 +894,9 @@ namespace gamescope
 
         bool m_bCanUseModifiers = false;
         std::unordered_map<uint32_t, std::vector<uint64_t>> m_FormatModifiers;
+        zwp_linux_dmabuf_feedback_v1 *m_pDmabufFeedback = nullptr;
+        ags_dmabuf::Feedback m_DmabufFeedback;
+        bool m_bCrossGpu = false;
         std::unordered_map<uint32_t, wl_buffer *> m_ImportedFbs;
 
         uint32_t m_uPointerEnterSerial = 0;
@@ -964,11 +991,47 @@ namespace gamescope
         wl_buffer_add_listener( pHostBuffer, &s_BufferListener, this );
     }
 
+    CWaylandFb::CWaylandFb( CWaylandBackend *pBackend, const wlr_dmabuf_attributes &dmabuf )
+        : CBaseBackendFb()
+        , m_pBackend       { pBackend }
+        , m_oPendingDmabuf { dmabuf }
+    {
+        for ( int i = 0; i < dmabuf.n_planes; i++ )
+            m_oPendingDmabuf->fd[i] = fcntl( dmabuf.fd[i], F_DUPFD_CLOEXEC, 0 );
+    }
+
     CWaylandFb::~CWaylandFb()
     {
         // I own the pHostBuffer.
-        wl_buffer_destroy( m_pHostBuffer );
+        if ( m_pHostBuffer )
+            wl_buffer_destroy( m_pHostBuffer );
         m_pHostBuffer = nullptr;
+
+        if ( m_oPendingDmabuf )
+        {
+            for ( int i = 0; i < m_oPendingDmabuf->n_planes; i++ )
+            {
+                if ( m_oPendingDmabuf->fd[i] >= 0 )
+                    close( m_oPendingDmabuf->fd[i] );
+            }
+        }
+    }
+
+    IBackendFb *CWaylandFb::EnsureImported()
+    {
+        if ( m_pHostBuffer || !m_oPendingDmabuf )
+            return this;
+
+        for ( int i = 0; i < m_oPendingDmabuf->n_planes; i++ )
+        {
+            if ( m_oPendingDmabuf->fd[i] < 0 )
+                return this;
+        }
+
+        m_pHostBuffer = m_pBackend->CreateHostBuffer( &*m_oPendingDmabuf );
+        if ( m_pHostBuffer )
+            wl_buffer_add_listener( m_pHostBuffer, &s_BufferListener, this );
+        return this;
     }
 
     void CWaylandFb::OnCompositorAcquire()
@@ -1119,6 +1182,8 @@ namespace gamescope
                                                eLayer0Filter == GamescopeUpscaleFilter::PIXEL ) && !bLayer0ScreenSize;
 
             bNeedsFullComposite |= cv_composite_force;
+            // Across GPUs the host compositor gets one composited image, never the game's buffers.
+            bNeedsFullComposite |= m_pBackend->PresentsToOtherGpu();
             bNeedsFullComposite |= pFrameInfo->useFSRLayer0;
             bNeedsFullComposite |= pFrameInfo->useNISLayer0;
             bNeedsFullComposite |= pFrameInfo->useSGSRLayer0;
@@ -1187,7 +1252,7 @@ namespace gamescope
                 compositeLayer.opacity = 1.0;
                 compositeLayer.zpos = g_zposBase;
 
-                compositeLayer.tex = vulkan_get_last_output_image( false, false );
+                compositeLayer.tex = m_pBackend->PresentsToOtherGpu() ? vulkan_get_last_present_image() : vulkan_get_last_output_image( false, false );
                 compositeLayer.applyColorMgmt = false;
 
                 compositeLayer.filter = GamescopeUpscaleFilter::NEAREST;
@@ -2150,7 +2215,22 @@ namespace gamescope
         {
             return false;
         }
-        
+
+        {
+            const std::vector<dev_t> vulkanDevices = vulkan_dev_ids();
+            const ags_dmabuf::Decision decision = ags_dmabuf::decide( getenv( "AGS_STREAMSCOPE_CROSS_GPU" ), m_DmabufFeedback.mainDevice, vulkanDevices );
+            m_bCrossGpu = decision.bCrossGpu;
+            auto devName = []( std::optional<dev_t> oDev ) { return oDev ? std::to_string( major( *oDev ) ) + ":" + std::to_string( minor( *oDev ) ) : std::string( "none" ); };
+            xdg_log.infof( "Presentation: %s, because %s (host main device %s, Vulkan device %s, linux-dmabuf v%u)",
+                m_bCrossGpu ? "cross-GPU (one composited linear image per frame)" : "same GPU (planes as before)",
+                decision.pszReason,
+                devName( m_DmabufFeedback.mainDevice ).c_str(),
+                devName( vulkanDevices.empty() ? std::nullopt : std::optional<dev_t>( vulkanDevices.back() ) ).c_str(),
+                wl_proxy_get_version( (wl_proxy *)m_pLinuxDmabuf ) );
+            if ( m_bCrossGpu && !MainDeviceTakesLinearOutput() )
+                xdg_log.warnf( "The host compositor's main device lists no LINEAR 8-bit format; presenting LINEAR anyway" );
+        }
+
         if ( !wlsession_init() )
         {
             xdg_log.errorf( "Failed to initialize Wayland session" );
@@ -2184,7 +2264,8 @@ namespace gamescope
                 xdg_log.errorf( "Failed to create dummy black texture." );
                 return false;
             }
-            m_BlackFb = static_cast<CWaylandFb *>( m_pBlackTexture->GetBackendFb() );
+            IBackendFb *pBlackFb = m_pBlackTexture->GetBackendFb();
+            m_BlackFb = pBlackFb ? static_cast<CWaylandFb *>( pBlackFb->EnsureImported() ) : nullptr;
         }
 
         if ( m_BlackFb == nullptr )
@@ -2219,6 +2300,14 @@ namespace gamescope
     void CWaylandBackend::GetPreferredOutputFormat( uint32_t *pPrimaryPlaneFormat, uint32_t *pOverlayPlaneFormat ) const
     {
         // Prefer opaque for composition on the Wayland backend.
+
+        // Across GPUs the main device must read the format as LINEAR. If it names no such
+        // 8-bit format (or no tranches at all), keep the usual list.
+        const bool bMainLinear = m_bCrossGpu && MainDeviceTakesLinearOutput();
+        auto SupportsFormat = [this, bMainLinear]( uint32_t uDrmFormat )
+        {
+            return bMainLinear ? MainDeviceSupportsLinear( uDrmFormat ) : IBackend::SupportsFormat( uDrmFormat );
+        };
 
         uint32_t u8BitFormat = DRM_FORMAT_INVALID;
         if ( SupportsFormat( DRM_FORMAT_XRGB8888 ) )
@@ -2290,6 +2379,19 @@ namespace gamescope
 
     OwningRc<IBackendFb> CWaylandBackend::ImportDmabufToBackend( wlr_dmabuf_attributes *pDmaBuf )
     {
+        // Across GPUs only what we present reaches the host compositor, and only then.
+        if ( m_bCrossGpu )
+            return new CWaylandFb{ this, *pDmaBuf };
+
+        wl_buffer *pImportedBuffer = CreateHostBuffer( pDmaBuf );
+        if ( !pImportedBuffer )
+            return nullptr;
+
+        return new CWaylandFb{ this, pImportedBuffer };
+    }
+
+    wl_buffer *CWaylandBackend::CreateHostBuffer( wlr_dmabuf_attributes *pDmaBuf )
+    {
         zwp_linux_buffer_params_v1 *pBufferParams = zwp_linux_dmabuf_v1_create_params( m_pLinuxDmabuf );
         if ( !pBufferParams )
         {
@@ -2325,7 +2427,7 @@ namespace gamescope
 
         zwp_linux_buffer_params_v1_destroy( pBufferParams );
 
-        return new CWaylandFb{ this, pImportedBuffer };
+        return pImportedBuffer;
     }
 
     bool CWaylandBackend::UsesModifiers() const
@@ -2577,13 +2679,20 @@ namespace gamescope
         }
         else if ( !strcmp( pInterface, zwp_linux_dmabuf_v1_interface.name ) && uVersion >= 3 )
         {
-            m_pLinuxDmabuf = (zwp_linux_dmabuf_v1 *)wl_registry_bind( pRegistry, uName, &zwp_linux_dmabuf_v1_interface, 3u );
+            // Version 4 names the compositor's main device and replaces the modifier events.
+            const uint32_t uBindVersion = std::min( uVersion, 4u );
+            m_pLinuxDmabuf = (zwp_linux_dmabuf_v1 *)wl_registry_bind( pRegistry, uName, &zwp_linux_dmabuf_v1_interface, uBindVersion );
             static constexpr zwp_linux_dmabuf_v1_listener s_Listener =
             {
                 .format   = WAYLAND_NULL(), // Formats are also advertised by the modifier event, ignore them here.
                 .modifier = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Modifier ),
             };
             zwp_linux_dmabuf_v1_add_listener( m_pLinuxDmabuf, &s_Listener, this );
+            if ( uBindVersion >= 4 )
+            {
+                m_pDmabufFeedback = zwp_linux_dmabuf_v1_get_default_feedback( m_pLinuxDmabuf );
+                zwp_linux_dmabuf_feedback_v1_add_listener( m_pDmabufFeedback, &s_DmabufFeedbackListener, this );
+            }
         }
         else if ( !strcmp( pInterface, wp_viewporter_interface.name ) )
         {
@@ -2641,6 +2750,89 @@ namespace gamescope
         {
             m_pPrimarySelectionDeviceManager = (zwp_primary_selection_device_manager_v1 *)wl_registry_bind( pRegistry, uName, &zwp_primary_selection_device_manager_v1_interface, 1u );
         }
+    }
+
+    const zwp_linux_dmabuf_feedback_v1_listener CWaylandBackend::s_DmabufFeedbackListener =
+    {
+        .done                  = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_DmabufFeedback_Done ),
+        .format_table          = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_DmabufFeedback_FormatTable ),
+        .main_device           = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_DmabufFeedback_MainDevice ),
+        .tranche_done          = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_DmabufFeedback_TrancheDone ),
+        .tranche_target_device = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_DmabufFeedback_TrancheTargetDevice ),
+        .tranche_formats       = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_DmabufFeedback_TrancheFormats ),
+        .tranche_flags         = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_DmabufFeedback_TrancheFlags ),
+    };
+
+    void CWaylandBackend::Wayland_DmabufFeedback_Done( zwp_linux_dmabuf_feedback_v1 *pFeedback )
+    {
+        m_DmabufFeedback.done();
+        // The mode is chosen once at start and the maps are read from other threads, so take
+        // the first batch only. shortcut: a GPU hotplug later is not followed; restart for it.
+        zwp_linux_dmabuf_feedback_v1_destroy( m_pDmabufFeedback );
+        m_pDmabufFeedback = nullptr;
+        // The same set the version 3 modifier events gave.
+        m_FormatModifiers = m_DmabufFeedback.all;
+        m_bCanUseModifiers = false;
+        for ( const auto &[ uFormat, modifiers ] : m_FormatModifiers )
+        {
+            if ( !modifiers.empty() && ( modifiers.size() > 1 || modifiers[0] != DRM_FORMAT_MOD_INVALID ) )
+                m_bCanUseModifiers = true;
+        }
+    }
+
+    void CWaylandBackend::Wayland_DmabufFeedback_FormatTable( zwp_linux_dmabuf_feedback_v1 *pFeedback, int32_t nFd, uint32_t uSize )
+    {
+        void *pTable = mmap( nullptr, uSize, PROT_READ, MAP_PRIVATE, nFd, 0 );
+        close( nFd );
+        if ( pTable == MAP_FAILED )
+        {
+            xdg_log.errorf_errno( "Failed to map the linux-dmabuf format table" );
+            m_DmabufFeedback.table.clear();
+            return;
+        }
+        m_DmabufFeedback.table = ags_dmabuf::parse_table( pTable, uSize );
+        munmap( pTable, uSize );
+    }
+
+    void CWaylandBackend::Wayland_DmabufFeedback_MainDevice( zwp_linux_dmabuf_feedback_v1 *pFeedback, wl_array *pDevice )
+    {
+        m_DmabufFeedback.mainDevice = ags_dmabuf::read_dev( pDevice->data, pDevice->size );
+    }
+
+    void CWaylandBackend::Wayland_DmabufFeedback_TrancheDone( zwp_linux_dmabuf_feedback_v1 *pFeedback )
+    {
+        m_DmabufFeedback.tranche_done();
+    }
+
+    void CWaylandBackend::Wayland_DmabufFeedback_TrancheTargetDevice( zwp_linux_dmabuf_feedback_v1 *pFeedback, wl_array *pDevice )
+    {
+        m_DmabufFeedback.trancheDevice = ags_dmabuf::read_dev( pDevice->data, pDevice->size );
+    }
+
+    void CWaylandBackend::Wayland_DmabufFeedback_TrancheFormats( zwp_linux_dmabuf_feedback_v1 *pFeedback, wl_array *pIndices )
+    {
+        const uint16_t *pIndex = static_cast<const uint16_t *>( pIndices->data );
+        m_DmabufFeedback.trancheIndices.insert( m_DmabufFeedback.trancheIndices.end(), pIndex, pIndex + pIndices->size / sizeof( uint16_t ) );
+    }
+
+    void CWaylandBackend::Wayland_DmabufFeedback_TrancheFlags( zwp_linux_dmabuf_feedback_v1 *pFeedback, uint32_t uFlags )
+    {
+    }
+
+    bool CWaylandBackend::MainDeviceSupportsLinear( uint32_t uDrmFormat ) const
+    {
+        auto iter = m_DmabufFeedback.main.find( uDrmFormat );
+        return iter != m_DmabufFeedback.main.end() && Algorithm::Contains( iter->second, DRM_FORMAT_MOD_LINEAR );
+    }
+
+    bool CWaylandBackend::MainDeviceTakesLinearOutput() const
+    {
+        for ( uint32_t uFormat : { DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_ABGR8888 } )
+        {
+            if ( MainDeviceSupportsLinear( uFormat ) )
+                return true;
+        }
+        return false;
     }
 
     void CWaylandBackend::Wayland_Modifier( zwp_linux_dmabuf_v1 *pDmabuf, uint32_t uFormat, uint32_t uModifierHi, uint32_t uModifierLo )
