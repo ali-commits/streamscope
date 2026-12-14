@@ -10,9 +10,9 @@
 
 // How AGS names the window and process of the game it runs here: AGS_STREAMSCOPE_APP_ID,
 // AGS_STREAMSCOPE_TITLE and AGS_STREAMSCOPE_NAME. Unset means the Streamscope defaults.
-// AGS_STREAMSCOPE_DESKTOP_ENTRY and AGS_STREAMSCOPE_ICON_STEM: the game window's own icon is
-// saved as <stem>-<n>.png and the entry's Icon= line points at it, for shells that take the
-// icon from the desktop entry and ignore xdg_toplevel_icon (GNOME).
+// AGS_STREAMSCOPE_ICON_THEME: an icon theme folder (~/.local/share/icons) where the focused game
+// window's own icon is saved as hicolor/<size>x<size>/apps/<app_id>.png, for shells that take
+// the icon from the desktop entry's themed Icon= name and ignore xdg_toplevel_icon (GNOME).
 namespace ags_identity
 {
 	inline bool valid_app_id(std::string_view id)
@@ -69,15 +69,20 @@ namespace ags_identity
 		return s;
 	}
 
-	inline const std::string &desktop_entry()
+	inline const std::string &icon_theme()
 	{
-		static const std::string s = text_from(getenv("AGS_STREAMSCOPE_DESKTOP_ENTRY"), 4096, "");
+		static const std::string s = text_from(getenv("AGS_STREAMSCOPE_ICON_THEME"), 4096, "");
 		return s;
 	}
-	inline const std::string &icon_stem()
+
+	// The hicolor size folder for an icon: the smallest standard size that holds it.
+	inline uint32_t theme_size(uint32_t width, uint32_t height)
 	{
-		static const std::string s = text_from(getenv("AGS_STREAMSCOPE_ICON_STEM"), 4096, "");
-		return s;
+		uint32_t side = width > height ? width : height;
+		for (uint32_t size : {16u, 22u, 24u, 32u, 48u, 64u, 96u, 128u, 256u})
+			if (side <= size)
+				return size;
+		return 512;
 	}
 
 	struct Icon
@@ -112,26 +117,5 @@ namespace ags_identity
 			icon.rgba.insert(icon.rgba.end(), {uint8_t(argb >> 16), uint8_t(argb >> 8), uint8_t(argb), uint8_t(argb >> 24)});
 		}
 		return icon;
-	}
-
-	// The desktop entry text with one Icon= line, set to icon, right under [Desktop Entry].
-	inline std::string entry_with_icon(std::string_view entry, std::string_view icon)
-	{
-		std::string out;
-		size_t pos = 0;
-		while (pos < entry.size())
-		{
-			size_t end = entry.find('\n', pos);
-			if (end == std::string_view::npos)
-				end = entry.size();
-			std::string_view l = entry.substr(pos, end - pos);
-			pos = end + 1;
-			if (l.substr(0, 5) == "Icon=")
-				continue;
-			out.append(l).append("\n");
-			if (l == "[Desktop Entry]")
-				out.append("Icon=").append(icon).append("\n");
-		}
-		return out;
 	}
 }

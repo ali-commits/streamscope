@@ -59,6 +59,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/poll.h>
 #include <sys/inotify.h>
 #include <sys/time.h>
@@ -5341,61 +5342,40 @@ DumpFocusInfo()
 	}
 }
 
-// Save the focused game window's own icon for AGS and point its desktop entry at it
-// (AGS_STREAMSCOPE_DESKTOP_ENTRY, AGS_STREAMSCOPE_ICON_STEM). A new file name each time, so
-// the shell loads it afresh; the previous one is removed.
+// Save the focused game window's own icon into AGS's icon theme folder
+// (AGS_STREAMSCOPE_ICON_THEME) as hicolor/<size>x<size>/apps/<app_id>.png, then touch the
+// hicolor folder so the shell reloads the themed icon its desktop entry names.
 static void
 ags_save_window_icon( const std::shared_ptr<std::vector<uint32_t>> &pIcon )
 {
 	static std::vector<uint32_t> s_lastIcon;
 	static std::string s_lastPath;
-	static unsigned s_nSaved = 0;
-	const std::string &entry = ags_identity::desktop_entry();
-	const std::string &stem = ags_identity::icon_stem();
-	if ( entry.empty() || stem.empty() || !pIcon || *pIcon == s_lastIcon )
+	const std::string &theme = ags_identity::icon_theme();
+	if ( theme.empty() || !pIcon || *pIcon == s_lastIcon )
 		return;
 	ags_identity::Icon icon = ags_identity::largest_icon( *pIcon );
 	if ( icon.rgba.empty() )
 		return;
 	s_lastIcon = *pIcon;
 
-	std::ifstream in( entry );
-	if ( !in )
-		return; // AGS has not written the entry, or already removed it
-	std::string text( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
-	in.close();
-
-	std::string path = stem + "-" + std::to_string( ++s_nSaved ) + ".png";
+	uint32_t size = ags_identity::theme_size( icon.width, icon.height );
+	std::string hicolor = theme + "/hicolor";
+	std::string folder = hicolor + "/" + std::to_string( size ) + "x" + std::to_string( size ) + "/apps";
+	std::error_code ec;
+	std::filesystem::create_directories( folder, ec );
+	std::string path = folder + "/" + ags_identity::app_id() + ".png";
 	std::string tmp = path + ".tmp";
-	if ( !stbi_write_png( tmp.c_str(), icon.width, icon.height, 4, icon.rgba.data(), icon.width * 4 ) ||
+	if ( ec || !stbi_write_png( tmp.c_str(), icon.width, icon.height, 4, icon.rgba.data(), icon.width * 4 ) ||
 	     rename( tmp.c_str(), path.c_str() ) != 0 )
 	{
 		unlink( tmp.c_str() );
 		xwm_log.errorf( "AGS window icon: could not write %s", path.c_str() );
 		return;
 	}
-	std::string entryTmp = entry + ".tmp";
-	{
-		std::ofstream out( entryTmp, std::ios::trunc );
-		out << ags_identity::entry_with_icon( text, path );
-		if ( !out.flush() )
-		{
-			out.close();
-			unlink( entryTmp.c_str() );
-			unlink( path.c_str() );
-			xwm_log.errorf( "AGS window icon: could not write %s", entryTmp.c_str() );
-			return;
-		}
-	}
-	if ( rename( entryTmp.c_str(), entry.c_str() ) != 0 )
-	{
-		unlink( entryTmp.c_str() );
-		unlink( path.c_str() );
-		return;
-	}
-	if ( !s_lastPath.empty() )
+	if ( !s_lastPath.empty() && s_lastPath != path )
 		unlink( s_lastPath.c_str() );
 	s_lastPath = path;
+	utimensat( AT_FDCWD, hicolor.c_str(), nullptr, 0 );
 }
 
 static void

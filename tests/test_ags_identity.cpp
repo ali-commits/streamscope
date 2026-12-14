@@ -43,7 +43,7 @@ int main()
 	assert(largest_icon({0, 0}).rgba.empty());
 	assert(largest_icon({1, 1, 7, 9, 9}).width == 1); // trailing junk ignored
 
-	assert(entry_with_icon("[Desktop Entry]\nName=A\nIcon=/old.png\nNoDisplay=true\n", "/new.png") ==
-	       "[Desktop Entry]\nIcon=/new.png\nName=A\nNoDisplay=true\n");
-	assert(entry_with_icon("[Desktop Entry]\nName=A", "/n.png") == "[Desktop Entry]\nIcon=/n.png\nName=A\n");
+	assert(theme_size(32, 32) == 32);
+	assert(theme_size(40, 30) == 48);
+	assert(theme_size(1024, 1024) == 512);
 }
