@@ -30,6 +30,7 @@ means the Streamscope defaults, exactly as before.
 | `AGS_STREAMSCOPE_TITLE` | Window title when the focused game has no title of its own (also the initial title and the SDL app name). Cut to 256 bytes on a UTF-8 boundary; empty means `Streamscope` |
 | `AGS_STREAMSCOPE_NAME` | Main thread name, which `ps`, `top` and system monitors show. Cut to 15 bytes on a UTF-8 boundary; empty means `streamscope`. Other threads keep their names |
 | `AGS_STREAMSCOPE_ICON_THEME` | An icon theme folder (AGS passes `~/.local/share/icons`). The focused game window's own icon (the largest `_NET_WM_ICON` image) is saved as `hicolor/<size>x<size>/apps/<app_id>.png`, replacing the one before, and `hicolor` is touched so the shell reloads the themed icon the desktop entry names. For shells that ignore `xdg_toplevel_icon` (GNOME) and cache an icon given by path. AGS removes the file when the game ends |
+| `AGS_ONE_MODE` | Set: the game's Xwayland does not force XRandR emulation, so it offers only the session's game size (`-w`/`-h`) and a mode the game saved on another device is not valid. AGS sets it for local play, with Wine's fullscreen hack off, so a game renders at the screen's size and the picture and pointer map 1:1. Unset keeps upstream behaviour (streams keep the emulated modes for Follow the game) |
 
 ## Cross-GPU presentation
 

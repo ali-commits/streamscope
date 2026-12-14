@@ -1974,7 +1974,9 @@ gamescope_xwayland_server_t::gamescope_xwayland_server_t(wl_display *display, in
 		.lazy = false,
 		.enable_wm = false,
 		.no_touch_pointer_emulation = g_bNoTouchPointerEmulation,
-		.force_xrandr_emulation = true,
+		// AGS_ONE_MODE (AGS local play): the game's X display offers only the session's size, so a
+		// mode the game saved on another device is not valid here. Unset keeps upstream behaviour.
+		.force_xrandr_emulation = getenv( "AGS_ONE_MODE" ) == nullptr,
 	};
 	xwayland_server = wlr_xwayland_server_create(display, &xwayland_options);
 	if (!xwayland_server)
