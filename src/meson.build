@@ -123,6 +123,7 @@ src = [
   'ime.cpp',
   'mangoapp.cpp',
   'Timeline.cpp',
+  'ags_cross_gpu_vulkan.cpp',
   'reshade_effect_manager.cpp',
   'backend.cpp',
   'x11cursor.cpp',

@@ -146,6 +146,7 @@ public:
 			bExportable = false;
 			bOutputImage = false;
 			bColorAttachment = false;
+			bConcurrentCopy = false;
 			imageType = VK_IMAGE_TYPE_2D;
 		}
 
@@ -159,6 +160,8 @@ public:
 		bool bExportable : 1;
 		bool bOutputImage : 1;
 		bool bColorAttachment : 1;
+		// Cross-GPU: also read by the copy queue family, without ownership transfers.
+		bool bConcurrentCopy : 1;
 		VkImageType imageType;
 	};
 
@@ -485,7 +488,30 @@ bool acquire_next_image( void );
 
 bool vulkan_primary_dev_id(dev_t *id);
 std::vector<dev_t> vulkan_dev_ids();
-gamescope::Rc<CVulkanTexture> vulkan_get_last_present_image();
+
+// Cross-GPU present (see ags_cross_gpu_vulkan.cpp). Main thread only, except
+// vulkan_cross_gpu_wait and vulkan_cross_gpu_completed.
+struct CrossGpuSubmit_t
+{
+	uint64_t ulPoint = 0;  // point of the copy timeline that signals when the image is complete
+	int nSyncFd = -1;      // a sync_file of that point when asked for; the caller owns it
+};
+bool vulkan_cross_gpu_init( bool bExportSyncFd );
+bool vulkan_cross_gpu_exports_sync_fd();
+const char *vulkan_cross_gpu_queue_desc();
+// Starts a frame: returns its index for the calls below.
+uint32_t vulkan_cross_gpu_begin_frame();
+// The next vulkan_composite of the output (not overrides) times itself into this frame.
+void vulkan_cross_gpu_arm_composite_timing( uint32_t uFrame );
+void vulkan_cross_gpu_composite_timestamp( CVulkanCmdBuffer *pCmdBuffer, bool bEnd );
+// Copies pSrc into pDst on the copy queue after oWaitCompositeSeq; with no pSrc it only waits and signals.
+std::optional<CrossGpuSubmit_t> vulkan_cross_gpu_submit( uint32_t uFrame, gamescope::Rc<CVulkanTexture> pSrc, gamescope::Rc<CVulkanTexture> pDst, std::optional<uint64_t> oWaitCompositeSeq, bool bExportSyncFd );
+bool vulkan_cross_gpu_wait( uint64_t ulPoint, uint64_t ulTimeoutNs );
+uint64_t vulkan_cross_gpu_completed();
+// GPU time of the frame's present work (composite and copy), once it is complete.
+std::optional<uint64_t> vulkan_cross_gpu_gpu_ns( uint32_t uFrame );
+// The linear images the host compositor reads.
+std::vector<gamescope::OwningRc<CVulkanTexture>> &vulkan_cross_gpu_ring();
 bool vulkan_supports_modifiers(void);
 
 gamescope::Rc<CVulkanTexture> vulkan_create_1d_lut(uint32_t size);
@@ -599,7 +625,7 @@ struct VulkanOutput_t
 	uint32_t nOutImage; // swapchain index in nested mode, or ping/pong between two RTs
 	std::vector<gamescope::OwningRc<CVulkanTexture>> outputImages;
 	std::vector<gamescope::OwningRc<CVulkanTexture>> outputImagesPartialOverlay;
-	// Cross-GPU copy mode only: linear images the other GPU reads, one per output image.
+	// Cross-GPU only: the linear images the other GPU reads.
 	std::vector<gamescope::OwningRc<CVulkanTexture>> presentImages;
 	gamescope::OwningRc<CVulkanTexture> temporaryHackyBlankImage;
 
@@ -739,7 +765,8 @@ static inline uint32_t div_roundup(uint32_t x, uint32_t y)
 	VK_FUNC(GetPhysicalDeviceSurfaceCapabilitiesKHR) \
 	VK_FUNC(GetPhysicalDeviceSurfaceFormatsKHR) \
 	VK_FUNC(GetPhysicalDeviceSurfacePresentModesKHR) \
-	VK_FUNC(GetPhysicalDeviceSurfaceSupportKHR)
+	VK_FUNC(GetPhysicalDeviceSurfaceSupportKHR) \
+	VK_FUNC(GetPhysicalDeviceExternalSemaphoreProperties)
 
 #define VULKAN_DEVICE_FUNCTIONS \
 	VK_FUNC(AcquireNextImageKHR) \
@@ -809,6 +836,7 @@ static inline uint32_t div_roundup(uint32_t x, uint32_t y)
 	VK_FUNC(QueueWaitIdle) \
 	VK_FUNC(ResetCommandBuffer) \
 	VK_FUNC(ResetFences) \
+	VK_FUNC(ResetQueryPool) \
 	VK_FUNC(UnmapMemory) \
 	VK_FUNC(UpdateDescriptorSets) \
 	VK_FUNC(WaitForFences) \
@@ -878,6 +906,12 @@ public:
 	inline bool hasDrmPrimaryDevId() {return m_bHasDrmPrimaryDevId;}
 	inline dev_t primaryDevId() {return m_drmPrimaryDevId;}
 	inline dev_t renderDevId() {return m_drmRenderDevId;}
+	// Cross-GPU present: the transfer-only family when the device has one, else the composite queue.
+	inline VkQueue copyQueue() {return m_copyQueue ? m_copyQueue : m_queue;}
+	inline uint32_t copyQueueFamily() {return m_copyQueue ? m_copyQueueFamily : m_queueFamily;}
+	inline bool hasSeparateCopyQueue() {return m_copyQueue != nullptr;}
+	inline bool hostQueryReset() {return m_bHostQueryReset;}
+	inline VkSemaphore scratchTimelineSemaphore() {return m_scratchTimelineSemaphore;}
 	inline bool supportsFp16() {return m_bSupportsFp16;}
 	inline std::vector<VkExtensionProperties>& supportedExtensions() {return m_supportedExts;}
 
@@ -940,6 +974,10 @@ protected:
 	int m_drmRendererFd = -1;
 	dev_t m_drmPrimaryDevId = 0;
 	dev_t m_drmRenderDevId = 0;
+
+	VkQueue m_copyQueue = nullptr;
+	uint32_t m_copyQueueFamily = -1;
+	bool m_bHostQueryReset = false;
 
 	bool m_bSupportsFp16 = false;
 	uint32_t m_uVendorID = 0;

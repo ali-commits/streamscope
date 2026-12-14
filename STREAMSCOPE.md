@@ -13,7 +13,7 @@ below each start at Valve's Gamescope 3.17.0 (e6674a98118ca7b098b98a3874b8f195ae
 | `ags/pipewire-startup` | Guard PipeWire allocations before backend startup |
 | `ags/capture-gap` | Copy a single opaque 8-bit game surface into the SDR capture instead of running the blit (same codes, less GPU time); starts at `ags/main`; `AGS_CAPTURE_DIRECT_COPY=0` restores the blit |
 | `fix/centered-fullscreen-child` | WSI: a game's child window at its own mode inside a root-sized fullscreen toplevel flips (HDR, centred) as the toplevel's direct child when nothing else is mapped there; the cursor follows a committed buffer smaller than the window, like the picture; starts at `fix/offscreen-toplevel` |
-| `ags/prime-present` | Wayland backend on a host compositor that renders on another GPU (see Cross-GPU presentation); starts at `ags/main` |
+| `ags/cross-gpu` | Wayland backend on a host compositor that renders on another GPU: copy engine, explicit sync, per-second log (see Cross-GPU presentation); starts at `ags/main`, includes the `ags/prime-present` prototype |
 | `ags/game-identity` | Name the window and process after the game AGS runs (see Game identity); starts at `ags/main` |
 
 The integration branch is `ags/main`. Its source integration commit
@@ -35,16 +35,49 @@ means the Streamscope defaults, exactly as before.
 
 The Wayland backend binds linux-dmabuf version 4 and compares the default feedback's
 main device with its own Vulkan device (primary or render node). When they differ, the
-host compositor gets one composited image per frame: linear, exported as a dma-buf with
-the LINEAR modifier, in host memory when the driver allows it (otherwise composited in
-device memory and copied into a linear image). Game and other client buffers are given
-to the host compositor only if presented, which this mode never does, and the formats
-offered to games are no longer limited to what the host compositor imports. One log line
-at start says which mode was chosen and why. Same GPU, or no version 4: planes as before.
+host compositor only ever gets images from a ring of three linear images in host memory,
+exported as dma-bufs with the LINEAR modifier. Game and other client buffers never reach
+it, and the formats offered to games are not limited to what it imports. The decision is
+made before the Vulkan queues are created. Same GPU, or no version 4: planes as before,
+unchanged.
+
+Each frame takes one of two paths:
+
+- **Copy**: one opaque layer that fills the output 1:1 in the output's own format, SDR,
+  with nothing Streamscope would composite on one GPU either (no overlay, cursor layer,
+  upscaler, blur, fade, colour slider, ReShade, rotation). The game's buffer is copied as
+  is into a ring image with `vkCmdCopyImage` on a transfer-only queue family (the copy
+  engine) when the device has one, else on the composite queue. The pixels are the
+  game's own, as in its own window.
+- **Composite**: everything else. Streamscope composites into device memory, then one
+  copy on the same copy queue puts it into a ring image. Optionally the shaders write
+  linear host images directly instead.
+
+The present never waits for the GPU. With `wp_linux_drm_syncobj_manager_v1` the commit
+goes out at once with an acquire point (the copy's sync_file in a DRM timeline syncobj,
+on the Vulkan device's render node or, without timeline support there, the host's) and a
+release point on a timeline per ring image. Without it a waiter thread watches the copy's
+timeline and wakes the main loop, which commits. Either way at most one frame is in
+flight, a ring image is reused only after the host released it (its release point, or
+`wl_buffer.release`) and our copy into it finished, and when all three are busy the frame
+is shown at the next vblank instead (counted as dropped). Draw time for frame pacing runs
+until the image is complete, as before, and the vblank clock still comes from
+`wp_presentation` feedback on the toplevel.
+
+Once a second a `xdg_backend` line reports the path (copy, composite or mixed and the last
+reason to composite), frames, dropped frames, waits at the start of a present for the
+previous frame, the mean and maximum GPU time of the present work (composite and copy,
+from timestamps; `n/a` without them) and the mean and maximum CPU time of the present
+call, the sync method and the copy queue.
 
 | Variable | Effect |
 | --- | --- |
 | `AGS_STREAMSCOPE_CROSS_GPU` | `1` forces the cross-GPU mode, `0` forces the same-GPU mode; anything else detects |
+| `AGS_STREAMSCOPE_CROSS_GPU_COPY` | `0` composites every frame; default copies where it is lossless |
+| `AGS_STREAMSCOPE_CROSS_GPU_QUEUE` | `general` copies on the composite queue; default `transfer` uses a transfer-only family when there is one |
+| `AGS_STREAMSCOPE_CROSS_GPU_COMPOSITE` | `linear` has the shaders write linear host images, presented without a copy (the prototype; falls back when the device cannot); default `device` composites in device memory and copies |
+| `AGS_STREAMSCOPE_CROSS_GPU_SYNC` | `thread` never uses explicit sync; `block` waits for the GPU in the present call (the prototype); default `auto` uses linux-drm-syncobj when the host offers it (not with `COMPOSITE=linear`), else `thread` |
+| `AGS_STREAMSCOPE_CROSS_GPU_STATS` | `0` turns the once-a-second line off |
 
 ## Upstream candidates
 

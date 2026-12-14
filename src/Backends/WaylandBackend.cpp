@@ -13,6 +13,7 @@
 #include "Utils/TempFiles.h"
 #include "ags_identity.hpp"
 #include "ags_dmabuf_feedback.hpp"
+#include "ags_cross_gpu.hpp"
 
 #include <cstring>
 #include <unordered_map>
@@ -22,6 +23,10 @@
 #include <sys/sysmacros.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <array>
+#include <condition_variable>
+#include <thread>
+#include <xf86drm.h>
 #include <linux/input-event-codes.h>
 #include <xkbcommon/xkbcommon.h>
 #include <libdecor.h>
@@ -40,6 +45,7 @@
 #include <primary-selection-unstable-v1-client-protocol.h>
 #include <fractional-scale-v1-client-protocol.h>
 #include <xdg-toplevel-icon-v1-client-protocol.h>
+#include <linux-drm-syncobj-v1-client-protocol.h>
 #include "wlr_end.hpp"
 
 #include "drm_include.h"
@@ -233,6 +239,20 @@ namespace gamescope
 
         std::optional<WaylandPlaneState> GetCurrentState() { std::unique_lock lock( m_PlaneStateLock ); return m_oCurrentPlaneState; }
 
+        // Cross-GPU explicit sync: sent with the next buffer attach only (the protocol
+        // refuses points without a buffer), then forgotten either way.
+        struct SyncPoints
+        {
+            wp_linux_drm_syncobj_surface_v1 *pSurface;
+            wp_linux_drm_syncobj_timeline_v1 *pAcquire;
+            uint64_t ulAcquire;
+            wp_linux_drm_syncobj_timeline_v1 *pRelease;
+            uint64_t ulRelease;
+        };
+        void SetSyncPoints( const SyncPoints &points ) { m_oSyncPoints = points; }
+        // Whether the last Present attached a buffer.
+        bool LastPresentAttached() const { return m_bLastPresentAttached; }
+
         void UpdateVRRRefreshRate();
 
     private:
@@ -315,6 +335,9 @@ namespace gamescope
 
         std::mutex m_PlaneStateLock;
         std::optional<WaylandPlaneState> m_oCurrentPlaneState;
+
+        std::optional<SyncPoints> m_oSyncPoints;
+        bool m_bLastPresentAttached = false;
     };
     const wl_surface_listener CWaylandPlane::s_SurfaceListener =
     {
@@ -473,9 +496,74 @@ namespace gamescope
         virtual void SetTitle( std::shared_ptr<std::string> szTitle ) override;
         virtual void SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels ) override;
         virtual void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection ) override;
+
+        // Cross-GPU: commits the frame whose GPU work finished, and releases what it held.
+        // bBlock waits for it first. Main thread.
+        void FinishCrossGpuFrame( bool bBlock );
     private:
 
         friend CWaylandPlane;
+
+        // Cross-GPU present (the host compositor reads our images on another GPU).
+        int PresentCrossGpu( const FrameInfo_t *pFrameInfo );
+        bool InitCrossGpu();
+        bool InitCrossGpuSync();
+        void DestroyCrossGpuSync();
+        struct CrossGpuFrame_t;
+        void CommitCrossGpu( CrossGpuFrame_t &frame );
+        void CompleteCrossGpu( CrossGpuFrame_t &frame, uint64_t ulDoneTime );
+        void CrossGpuWaiterThread();
+
+        static constexpr uint32_t k_uCrossGpuRing = 3;
+        struct CrossGpuFrame_t
+        {
+            uint64_t ulPoint = 0;
+            uint32_t uFrame = 0;                   // vulkan_cross_gpu frame (timing)
+            std::optional<uint32_t> oSlot;         // ring slot, none for a linear output image
+            gamescope::Rc<CVulkanTexture> pSrc;    // held until the copy has read it
+            gamescope::Rc<CVulkanTexture> pImage;  // what the host compositor reads
+            GamescopeAppTextureColorspace eColorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
+            bool bCommitted = false;
+            uint64_t ulWakeupTime = 0;
+        };
+        struct CrossGpuSlot_t
+        {
+            CVulkanTexture *pImage = nullptr;      // the ring image this state belongs to
+            uint64_t ulLastUse = 0;
+            uint64_t ulCopyPoint = 0;
+            uint32_t uReleaseHandle = 0;           // explicit sync: one release timeline per image
+            wp_linux_drm_syncobj_timeline_v1 *pRelease = nullptr;
+            uint64_t ulReleasePoint = 0;           // last release point given; free once it is signalled
+        };
+        bool ReleasePointSignalled( const CrossGpuSlot_t &slot ) const;
+        bool ImportAcquirePoint( int nSyncFd, uint64_t ulPoint );
+        bool m_bCrossGpuInit = false;
+        bool m_bCrossGpuFailed = false;
+        bool m_bCrossGpuBlock = false;           // AGS_STREAMSCOPE_CROSS_GPU_SYNC=block
+        bool m_bCrossGpuSyncobj = false;         // linux-drm-syncobj in use
+        uint32_t m_uCrossGpuNoSlot = 0;          // presents in a row with every ring image busy
+        std::optional<CrossGpuFrame_t> m_oCrossGpuPending;
+        std::array<CrossGpuSlot_t, k_uCrossGpuRing> m_CrossGpuSlots{};
+        uint64_t m_ulCrossGpuFrames = 0;
+        ags_cross_gpu::Stats m_CrossGpuStats;
+        uint64_t m_ulCrossGpuStatsStart = 0;
+
+        // linux-drm-syncobj state, when used.
+        int m_nSyncobjDrmFd = -1;
+        bool m_bOwnSyncobjDrmFd = false;
+        uint32_t m_uAcquireHandle = 0;
+        uint32_t m_uImportHandle = 0;
+        wp_linux_drm_syncobj_timeline_v1 *m_pAcquireTimeline = nullptr;
+        wp_linux_drm_syncobj_surface_v1 *m_pSyncobjSurface = nullptr;
+
+        // Waits for the GPU off the main thread, then wakes the main loop.
+        std::thread m_CrossGpuWaiter;
+        std::mutex m_CrossGpuWaiterMutex;
+        std::condition_variable m_CrossGpuWaiterCv;
+        uint64_t m_ulCrossGpuWant = 0;
+        bool m_bCrossGpuWaiterStop = false;
+        std::atomic<uint64_t> m_ulCrossGpuDone = { 0 };
+        std::atomic<uint64_t> m_ulCrossGpuDoneTime = { 0 };
 
         BackendConnectorHDRInfo m_HDRInfo{};
         uint32_t m_uReferenceLuminance = 203;
@@ -512,11 +600,16 @@ namespace gamescope
         void Wayland_Buffer_Release( wl_buffer *pBuffer );
         static const wl_buffer_listener s_BufferListener;
 
+        // Cross-GPU ring images: attached and not yet released by the host compositor.
+        void SetHostHolds( bool bHolds ) { m_bHostHolds = bHolds; }
+        bool HostHolds() const { return m_bHostHolds; }
+
     private:
         CWaylandBackend *m_pBackend = nullptr;
         wl_buffer *m_pHostBuffer = nullptr;
         wlr_buffer *m_pClientBuffer = nullptr;
         bool m_bCompositorAcquired = false;
+        bool m_bHostHolds = false;
         std::optional<wlr_dmabuf_attributes> m_oPendingDmabuf;
     };
     const wl_buffer_listener CWaylandFb::s_BufferListener =
@@ -701,6 +794,7 @@ namespace gamescope
         virtual bool UsesModifiers() const override;
         virtual std::span<const uint64_t> GetSupportedModifiers( uint32_t uDrmFormat ) const override;
         virtual bool PresentsToOtherGpu() const override { return m_bCrossGpu; }
+        virtual void DecidePresentation() override;
 
         wl_buffer *CreateHostBuffer( wlr_dmabuf_attributes *pDmaBuf );
 
@@ -857,6 +951,7 @@ namespace gamescope
         zwp_relative_pointer_manager_v1 *m_pRelativePointerManager = nullptr;
         wp_fractional_scale_manager_v1 *m_pFractionalScaleManager = nullptr;
         xdg_toplevel_icon_manager_v1 *m_pToplevelIconManager = nullptr;
+        wp_linux_drm_syncobj_manager_v1 *m_pSyncobjManager = nullptr;
 
         // TODO: Restructure and remove the need for this.
         std::atomic<CWaylandConnector *> m_pFocusConnector;
@@ -1068,6 +1163,13 @@ namespace gamescope
 
         xdg_log.debugf( "buffer_release: %p", pBuffer );
 
+        // Across GPUs only ring images are attached, and the ring owns them.
+        if ( m_pBackend->PresentsToOtherGpu() )
+        {
+            m_bHostHolds = false;
+            return;
+        }
+
         if ( this == m_pBackend->GetBlackFb() )
             return;
 
@@ -1088,6 +1190,22 @@ namespace gamescope
 
     CWaylandConnector::~CWaylandConnector()
     {
+        if ( m_CrossGpuWaiter.joinable() )
+        {
+            {
+                std::scoped_lock lock( m_CrossGpuWaiterMutex );
+                m_bCrossGpuWaiterStop = true;
+            }
+            m_CrossGpuWaiterCv.notify_one();
+            m_CrossGpuWaiter.join();
+        }
+        // The GPU may still read what the last frame holds.
+        if ( m_oCrossGpuPending )
+            vulkan_cross_gpu_wait( m_oCrossGpuPending->ulPoint, 1'000'000'000ull );
+        m_oCrossGpuPending.reset();
+        if ( m_bCrossGpuSyncobj )
+            DestroyCrossGpuSync();
+
         m_pBackend->OnConnectorDestroyed( this );
     }
 
@@ -1163,6 +1281,9 @@ namespace gamescope
 
     int CWaylandConnector::Present( const FrameInfo_t *pFrameInfo, bool bAsync )
     {
+        if ( m_pBackend->PresentsToOtherGpu() )
+            return PresentCrossGpu( pFrameInfo );
+
         UpdateFullscreenState();
 
         bool bNeedsFullComposite = false;
@@ -1182,8 +1303,6 @@ namespace gamescope
                                                eLayer0Filter == GamescopeUpscaleFilter::PIXEL ) && !bLayer0ScreenSize;
 
             bNeedsFullComposite |= cv_composite_force;
-            // Across GPUs the host compositor gets one composited image, never the game's buffers.
-            bNeedsFullComposite |= m_pBackend->PresentsToOtherGpu();
             bNeedsFullComposite |= pFrameInfo->useFSRLayer0;
             bNeedsFullComposite |= pFrameInfo->useNISLayer0;
             bNeedsFullComposite |= pFrameInfo->useSGSRLayer0;
@@ -1252,7 +1371,7 @@ namespace gamescope
                 compositeLayer.opacity = 1.0;
                 compositeLayer.zpos = g_zposBase;
 
-                compositeLayer.tex = m_pBackend->PresentsToOtherGpu() ? vulkan_get_last_present_image() : vulkan_get_last_output_image( false, false );
+                compositeLayer.tex = vulkan_get_last_output_image( false, false );
                 compositeLayer.applyColorMgmt = false;
 
                 compositeLayer.filter = GamescopeUpscaleFilter::NEAREST;
@@ -1275,6 +1394,514 @@ namespace gamescope
         GetVBlankTimer().UpdateLastDrawTime( get_time_in_nanos() - g_SteamCompMgrVBlankTime.ulWakeupTime );
 
         m_pBackend->PollState();
+
+        return 0;
+    }
+
+    //////////////////
+    // Cross-GPU present
+    //////////////////
+
+    // The reasons Present composites on one GPU too, by name for the log.
+    static const char *CrossGpuCompositeReason( const FrameInfo_t *pFrameInfo, bool bSupportsColorManagement )
+    {
+        if ( pFrameInfo->layers.count() == 0 )
+            return "layers";
+        const FrameInfo_t::Layer_t &layer0 = pFrameInfo->layers.get( 0 );
+        const bool bLayer0ScreenSize = close_enough( layer0.scale.x, 1.0f ) && close_enough( layer0.scale.y, 1.0f );
+
+        if ( cv_composite_force )
+            return "forced";
+        if ( pFrameInfo->useFSRLayer0 || pFrameInfo->useNISLayer0 || pFrameInfo->useSGSRLayer0 )
+            return "upscale";
+        if ( pFrameInfo->blurLayer0 )
+            return "blur";
+        if ( ( layer0.filter == GamescopeUpscaleFilter::NEAREST || layer0.filter == GamescopeUpscaleFilter::PIXEL ) && !bLayer0ScreenSize )
+            return "scaled";
+        if ( g_bColorSliderInUse || ( g_bOutputHDREnabled && g_bHDRItmEnable ) )
+            return "colour";
+        if ( !bSupportsColorManagement && ColorspaceIsHDR( layer0.colorspace ) )
+            return "colour";
+        if ( pFrameInfo->bFadingOut )
+            return "fade";
+        if ( !g_reshade_effect.empty() )
+            return "reshade";
+        if ( g_uCompositeDebug & CompositeDebugFlag::Heatmap )
+            return "debug";
+        if ( g_uOutputRotation )
+            return "rotated";
+        return nullptr;
+    }
+
+    bool CWaylandConnector::InitCrossGpu()
+    {
+        if ( m_bCrossGpuInit || m_bCrossGpuFailed )
+            return m_bCrossGpuInit;
+        m_bCrossGpuFailed = true;
+
+        const ags_cross_gpu::Switches &sw = ags_cross_gpu::switches();
+        // Explicit sync gives each ring image its own release timeline, so not for
+        // composites presented straight from the linear output images.
+        const bool bTrySyncobj = sw.eSync == ags_cross_gpu::Sync::Auto && m_pBackend->m_pSyncobjManager &&
+            sw.eComposite == ags_cross_gpu::CompositeTarget::DeviceThenCopy;
+
+        if ( !vulkan_cross_gpu_init( bTrySyncobj ) )
+            return false;
+
+        m_bCrossGpuBlock = sw.eSync == ags_cross_gpu::Sync::Block;
+        m_bCrossGpuSyncobj = bTrySyncobj && vulkan_cross_gpu_exports_sync_fd() && InitCrossGpuSync();
+        if ( !m_bCrossGpuBlock )
+            m_CrossGpuWaiter = std::thread( [this]() { CrossGpuWaiterThread(); } );
+
+        xdg_log.infof( "Cross-GPU sync: %s", m_bCrossGpuBlock ? "the present waits for the GPU" :
+            m_bCrossGpuSyncobj ? "linux-drm-syncobj acquire and release points" :
+            m_pBackend->m_pSyncobjManager ? "a waiter thread (explicit sync not used)" : "a waiter thread (the host offers no explicit sync)" );
+
+        m_ulCrossGpuStatsStart = get_time_in_nanos();
+        m_bCrossGpuInit = true;
+        m_bCrossGpuFailed = false;
+        return true;
+    }
+
+    bool CWaylandConnector::InitCrossGpuSync()
+    {
+        auto HasTimelines = []( int nFd )
+        {
+            uint64_t ulCap = 0;
+            return nFd >= 0 && drmGetCap( nFd, DRM_CAP_SYNCOBJ_TIMELINE, &ulCap ) == 0 && ulCap;
+        };
+
+        // A syncobj belongs to no GPU in particular, so the host compositor's own device
+        // serves when ours lacks timelines.
+        m_nSyncobjDrmFd = g_device.drmRenderFd();
+        if ( !HasTimelines( m_nSyncobjDrmFd ) )
+        {
+            m_nSyncobjDrmFd = -1;
+            drmDevice *pDevice = nullptr;
+            if ( m_pBackend->m_DmabufFeedback.mainDevice && drmGetDeviceFromDevId( *m_pBackend->m_DmabufFeedback.mainDevice, 0, &pDevice ) == 0 )
+            {
+                if ( pDevice->available_nodes & ( 1 << DRM_NODE_RENDER ) )
+                {
+                    int nFd = open( pDevice->nodes[ DRM_NODE_RENDER ], O_RDWR | O_CLOEXEC );
+                    if ( HasTimelines( nFd ) )
+                    {
+                        m_nSyncobjDrmFd = nFd;
+                        m_bOwnSyncobjDrmFd = true;
+                    }
+                    else if ( nFd >= 0 )
+                        close( nFd );
+                }
+                drmFreeDevice( &pDevice );
+            }
+        }
+        if ( m_nSyncobjDrmFd < 0 )
+        {
+            xdg_log.infof( "Cross-GPU: no DRM device with timeline syncobjs" );
+            return false;
+        }
+
+        auto Import = [this]( uint32_t *pHandle ) -> wp_linux_drm_syncobj_timeline_v1 *
+        {
+            if ( drmSyncobjCreate( m_nSyncobjDrmFd, 0, pHandle ) != 0 )
+                return nullptr;
+            int nFd = -1;
+            if ( drmSyncobjHandleToFD( m_nSyncobjDrmFd, *pHandle, &nFd ) != 0 )
+                return nullptr;
+            wp_linux_drm_syncobj_timeline_v1 *pTimeline = wp_linux_drm_syncobj_manager_v1_import_timeline( m_pBackend->m_pSyncobjManager, nFd );
+            close( nFd );
+            return pTimeline;
+        };
+
+        bool bOk = drmSyncobjCreate( m_nSyncobjDrmFd, 0, &m_uImportHandle ) == 0;
+        bOk = bOk && ( m_pAcquireTimeline = Import( &m_uAcquireHandle ) );
+        for ( CrossGpuSlot_t &slot : m_CrossGpuSlots )
+            bOk = bOk && ( slot.pRelease = Import( &slot.uReleaseHandle ) );
+        if ( !bOk )
+        {
+            xdg_log.errorf_errno( "Cross-GPU: making the syncobj timelines failed" );
+            DestroyCrossGpuSync();
+            return false;
+        }
+
+        m_pSyncobjSurface = wp_linux_drm_syncobj_manager_v1_get_surface( m_pBackend->m_pSyncobjManager, m_Planes[0].GetSurface() );
+        return true;
+    }
+
+    void CWaylandConnector::DestroyCrossGpuSync()
+    {
+        if ( m_pSyncobjSurface )
+            wp_linux_drm_syncobj_surface_v1_destroy( m_pSyncobjSurface );
+        m_pSyncobjSurface = nullptr;
+        if ( m_pAcquireTimeline )
+            wp_linux_drm_syncobj_timeline_v1_destroy( m_pAcquireTimeline );
+        m_pAcquireTimeline = nullptr;
+        for ( CrossGpuSlot_t &slot : m_CrossGpuSlots )
+        {
+            if ( slot.pRelease )
+                wp_linux_drm_syncobj_timeline_v1_destroy( slot.pRelease );
+            slot.pRelease = nullptr;
+            if ( slot.uReleaseHandle )
+                drmSyncobjDestroy( m_nSyncobjDrmFd, slot.uReleaseHandle );
+            slot.uReleaseHandle = 0;
+        }
+        for ( uint32_t *pHandle : { &m_uAcquireHandle, &m_uImportHandle } )
+        {
+            if ( *pHandle )
+                drmSyncobjDestroy( m_nSyncobjDrmFd, *pHandle );
+            *pHandle = 0;
+        }
+        if ( m_bOwnSyncobjDrmFd && m_nSyncobjDrmFd >= 0 )
+            close( m_nSyncobjDrmFd );
+        m_nSyncobjDrmFd = -1;
+        m_bOwnSyncobjDrmFd = false;
+    }
+
+    bool CWaylandConnector::ReleasePointSignalled( const CrossGpuSlot_t &slot ) const
+    {
+        if ( slot.ulReleasePoint == 0 )
+            return true;
+        uint32_t uHandle = slot.uReleaseHandle;
+        uint64_t ulSignalled = 0;
+        if ( drmSyncobjQuery( m_nSyncobjDrmFd, &uHandle, &ulSignalled, 1 ) != 0 )
+            return false;
+        return ulSignalled >= slot.ulReleasePoint;
+    }
+
+    // The copy's sync_file becomes the acquire point the host compositor waits on.
+    bool CWaylandConnector::ImportAcquirePoint( int nSyncFd, uint64_t ulPoint )
+    {
+        if ( nSyncFd < 0 )
+            return false;
+        int nRet = drmSyncobjImportSyncFile( m_nSyncobjDrmFd, m_uImportHandle, nSyncFd );
+        if ( nRet == 0 )
+            nRet = drmSyncobjTransfer( m_nSyncobjDrmFd, m_uAcquireHandle, ulPoint, m_uImportHandle, 0, 0 );
+        close( nSyncFd );
+        return nRet == 0;
+    }
+
+    void CWaylandConnector::CrossGpuWaiterThread()
+    {
+        pthread_setname_np( pthread_self(), "gamescope-xgpu" );
+
+        std::unique_lock lock( m_CrossGpuWaiterMutex );
+        while ( true )
+        {
+            m_CrossGpuWaiterCv.wait( lock, [this]() { return m_bCrossGpuWaiterStop || m_ulCrossGpuWant > m_ulCrossGpuDone; } );
+            if ( m_bCrossGpuWaiterStop )
+                return;
+
+            const uint64_t ulWant = m_ulCrossGpuWant;
+            lock.unlock();
+            // Bounded so a stop request is seen even if the GPU hangs.
+            const bool bDone = vulkan_cross_gpu_wait( ulWant, 100'000'000ull );
+            lock.lock();
+
+            if ( bDone )
+            {
+                m_ulCrossGpuDoneTime = get_time_in_nanos();
+                m_ulCrossGpuDone = ulWant;
+                nudge_steamcompmgr();
+            }
+        }
+    }
+
+    void CWaylandConnector::FinishCrossGpuFrame( bool bBlock )
+    {
+        if ( !m_oCrossGpuPending )
+            return;
+
+        CrossGpuFrame_t &frame = *m_oCrossGpuPending;
+        uint64_t ulDoneTime = 0;
+        if ( m_ulCrossGpuDone >= frame.ulPoint )
+            ulDoneTime = m_ulCrossGpuDoneTime;
+        else if ( vulkan_cross_gpu_completed() >= frame.ulPoint )
+            ulDoneTime = get_time_in_nanos();
+        else if ( bBlock )
+        {
+            m_CrossGpuStats.ulWaits++;
+            vulkan_cross_gpu_wait( frame.ulPoint, ~0ull );
+            ulDoneTime = get_time_in_nanos();
+        }
+        else
+            return;
+
+        if ( !frame.bCommitted )
+            CommitCrossGpu( frame );
+        CompleteCrossGpu( frame, ulDoneTime );
+        m_oCrossGpuPending.reset();
+    }
+
+    void CWaylandConnector::CompleteCrossGpu( CrossGpuFrame_t &frame, uint64_t ulDoneTime )
+    {
+        if ( std::optional<uint64_t> oGpuNs = vulkan_cross_gpu_gpu_ns( frame.uFrame ) )
+            m_CrossGpuStats.gpu.add( *oGpuNs );
+
+        // Draw time runs until the image is complete, as when the present waited for it.
+        GetVBlankTimer().UpdateLastDrawTime( ulDoneTime - frame.ulWakeupTime );
+
+        // The game's buffer goes back to the game as soon as the copy has read it.
+        frame.pSrc = nullptr;
+    }
+
+    void CWaylandConnector::CommitCrossGpu( CrossGpuFrame_t &frame )
+    {
+        frame.bCommitted = true;
+
+        UpdateFullscreenState();
+
+        CWaylandFb *pFb = nullptr;
+        std::optional<WaylandPlaneState> oState;
+        if ( m_bVisible && frame.pImage && frame.pImage->GetBackendFb() )
+        {
+            pFb = static_cast<CWaylandFb *>( frame.pImage->GetBackendFb()->EnsureImported() );
+            if ( wl_buffer *pBuffer = pFb->GetHostBuffer() )
+            {
+                oState = ClipPlane( WaylandPlaneState
+                {
+                    .pBuffer      = pBuffer,
+                    .nDestX       = 0,
+                    .nDestY       = 0,
+                    .flSrcX       = 0.0,
+                    .flSrcY       = 0.0,
+                    .flSrcWidth   = double( frame.pImage->width() ),
+                    .flSrcHeight  = double( frame.pImage->height() ),
+                    .nDstWidth    = int32_t( frame.pImage->width() ),
+                    .nDstHeight   = int32_t( frame.pImage->height() ),
+                    .eColorspace  = frame.eColorspace,
+                    .bOpaque      = true,
+                    .uFractionalScale = m_Planes[0].GetScale(),
+                } );
+            }
+        }
+
+        CrossGpuSlot_t *pSlot = frame.oSlot ? &m_CrossGpuSlots[ *frame.oSlot ] : nullptr;
+        // With explicit sync on, a buffer without points is a protocol error; only ring images have them.
+        if ( m_pSyncobjSurface && !pSlot )
+            oState.reset();
+        if ( oState && m_pSyncobjSurface && pSlot )
+            m_Planes[0].SetSyncPoints( { m_pSyncobjSurface, m_pAcquireTimeline, frame.ulPoint, pSlot->pRelease, pSlot->ulReleasePoint + 1 } );
+
+        m_Planes[0].Present( oState );
+        if ( m_Planes[0].LastPresentAttached() )
+        {
+            if ( m_pSyncobjSurface && pSlot )
+                pSlot->ulReleasePoint++;
+            else
+                pFb->SetHostHolds( true );
+        }
+
+        for ( size_t i = 1; i < std::size( m_Planes ); i++ )
+            m_Planes[i].Present( nullptr );
+
+        for ( int i = int( std::size( m_Planes ) ) - 1; i >= 0; i-- )
+            m_Planes[i].Commit();
+
+        wl_display_flush( m_pBackend->GetDisplay() );
+    }
+
+    int CWaylandConnector::PresentCrossGpu( const FrameInfo_t *pFrameInfo )
+    {
+        const uint64_t ulStart = get_time_in_nanos();
+        const ags_cross_gpu::Switches &sw = ags_cross_gpu::switches();
+
+        if ( !InitCrossGpu() )
+        {
+            xdg_log.errorf( "Cross-GPU present could not start" );
+            return -EINVAL;
+        }
+
+        // One frame in flight: the previous one goes out first.
+        FinishCrossGpuFrame( true );
+
+        // No present waits for its composite any more, so reclaim command buffers and the upload ring here.
+        vulkan_garbage_collect();
+
+        CrossGpuFrame_t frame;
+        frame.ulWakeupTime = g_SteamCompMgrVBlankTime.ulWakeupTime;
+        ags_cross_gpu::PathChoice choice{ ags_cross_gpu::Path::Composite, "hidden" };
+
+        if ( m_bVisible )
+        {
+            std::vector<OwningRc<CVulkanTexture>> &ring = vulkan_cross_gpu_ring();
+            if ( ring.size() != k_uCrossGpuRing || !ring[0] )
+            {
+                xdg_log.errorf( "Cross-GPU: no linear images" );
+                return -EINVAL;
+            }
+            CVulkanTexture *pRing0 = ring[0].get();
+
+            const FrameInfo_t::Layer_t *pLayer0 = pFrameInfo->layers.count() ? &pFrameInfo->layers.get( 0 ) : nullptr;
+            CVulkanTexture *pTex = pLayer0 ? pLayer0->tex.get() : nullptr;
+            const ags_cross_gpu::FrameFacts facts =
+            {
+                .bCopyAllowed       = sw.bCopy,
+                .pszCompositeReason = CrossGpuCompositeReason( pFrameInfo, m_pBackend->SupportsColorManagement() ),
+                .uLayerCount        = uint32_t( pFrameInfo->layers.count() ),
+                .bTexture           = pTex != nullptr,
+                .uTexWidth          = pTex ? pTex->width() : 0,
+                .uTexHeight         = pTex ? pTex->height() : 0,
+                .uOutWidth          = pRing0->width(),
+                .uOutHeight         = pRing0->height(),
+                .bScaleOne          = pLayer0 && close_enough( pLayer0->scale.x, 1.0f ) && close_enough( pLayer0->scale.y, 1.0f ),
+                .bOffsetZero        = pLayer0 && close_enough( pLayer0->offset.x, 0.0f ) && close_enough( pLayer0->offset.y, 0.0f ),
+                .bOpacityOne        = pLayer0 && close_enough( pLayer0->opacity, 1.0f ),
+                .bSameFormat        = pTex && pTex->format() == pRing0->format(),
+                .bSrcAlpha          = pLayer0 && pLayer0->hasAlpha(),
+                .bDstAlpha          = DRMFormatHasAlpha( pRing0->drmFormat() ),
+                .bTransferSrc       = pTex && pTex->transferSrc() && pTex->externalImage(),
+                .bSdr               = pLayer0 && pFrameInfo->outputEncodingEOTF != EOTF_PQ &&
+                                      ( pLayer0->colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB || pLayer0->colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU ),
+            };
+            choice = ags_cross_gpu::choose_path( facts );
+
+            // Composites written straight into a linear output image skip the ring.
+            gamescope::Rc<CVulkanTexture> pLastOutput = vulkan_get_last_output_image( false, false );
+            const bool bLinearOutput = pLastOutput && pLastOutput->GetBackendFb() != nullptr;
+            if ( choice.ePath == ags_cross_gpu::Path::Copy || !bLinearOutput )
+            {
+                const uint64_t ulCompleted = vulkan_cross_gpu_completed();
+                std::array<ags_cross_gpu::Slot, k_uCrossGpuRing> slots{};
+                for ( uint32_t i = 0; i < k_uCrossGpuRing; i++ )
+                {
+                    CrossGpuSlot_t &slot = m_CrossGpuSlots[ i ];
+                    // A remade ring (resize) starts over; release timelines carry on.
+                    if ( slot.pImage != ring[ i ].get() )
+                    {
+                        slot.pImage = ring[ i ].get();
+                        slot.ulLastUse = 0;
+                        slot.ulCopyPoint = 0;
+                    }
+                    CWaylandFb *pFb = static_cast<CWaylandFb *>( ring[ i ]->GetBackendFb() );
+                    slots[ i ].bHostHolds = m_bCrossGpuSyncobj ? !ReleasePointSignalled( slot ) : ( pFb && pFb->HostHolds() );
+                    slots[ i ].bGpuBusy = slot.ulCopyPoint > ulCompleted;
+                    slots[ i ].ulLastUse = slot.ulLastUse;
+                }
+
+                std::optional<uint32_t> oSlot = ags_cross_gpu::choose_slot( slots );
+                if ( !oSlot )
+                {
+                    // Every image is still read: show this frame at the next vblank instead of tearing one.
+                    // shortcut: after half a second of that, reuse the oldest; a host that never releases is broken.
+                    if ( ++m_uCrossGpuNoSlot < 30 )
+                    {
+                        m_CrossGpuStats.ulDropped++;
+                        force_repaint();
+                        m_pBackend->PollState();
+                        return 0;
+                    }
+                    xdg_log.warnf( "Cross-GPU: the host compositor holds every image; reusing the oldest" );
+                    oSlot = 0;
+                    for ( uint32_t i = 1; i < k_uCrossGpuRing; i++ )
+                    {
+                        if ( slots[ i ].ulLastUse < slots[ *oSlot ].ulLastUse )
+                            oSlot = i;
+                    }
+                    // Never write one our own copy is still writing.
+                    if ( slots[ *oSlot ].bGpuBusy )
+                        vulkan_cross_gpu_wait( m_CrossGpuSlots[ *oSlot ].ulCopyPoint, ~0ull );
+                }
+                m_uCrossGpuNoSlot = 0;
+                frame.oSlot = oSlot;
+            }
+
+            frame.uFrame = vulkan_cross_gpu_begin_frame();
+            std::optional<CrossGpuSubmit_t> oSubmit;
+            if ( choice.ePath == ags_cross_gpu::Path::Copy )
+            {
+                frame.pSrc = pLayer0->tex;
+                frame.pImage = ring[ *frame.oSlot ];
+                // The same pixels the composite would write (SDR only), so the same description.
+                frame.eColorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
+                oSubmit = vulkan_cross_gpu_submit( frame.uFrame, frame.pSrc, frame.pImage, std::nullopt, m_bCrossGpuSyncobj );
+            }
+            else
+            {
+                vulkan_cross_gpu_arm_composite_timing( frame.uFrame );
+                std::optional<uint64_t> oCompositeSeq = vulkan_composite( (FrameInfo_t *)pFrameInfo, nullptr, false );
+                if ( !oCompositeSeq )
+                {
+                    xdg_log.errorf( "vulkan_composite failed" );
+                    return -EINVAL;
+                }
+                gamescope::Rc<CVulkanTexture> pOutput = vulkan_get_last_output_image( false, false );
+                frame.eColorspace = pFrameInfo->outputEncodingEOTF == EOTF_PQ ? GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ : GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
+                if ( frame.oSlot )
+                {
+                    frame.pSrc = pOutput;
+                    frame.pImage = ring[ *frame.oSlot ];
+                    oSubmit = vulkan_cross_gpu_submit( frame.uFrame, frame.pSrc, frame.pImage, oCompositeSeq, m_bCrossGpuSyncobj );
+                }
+                else
+                {
+                    frame.pImage = pOutput;
+                    oSubmit = vulkan_cross_gpu_submit( frame.uFrame, nullptr, nullptr, oCompositeSeq, false );
+                }
+            }
+            if ( !oSubmit )
+                return -EINVAL;
+            frame.ulPoint = oSubmit->ulPoint;
+
+            if ( frame.oSlot )
+            {
+                m_CrossGpuSlots[ *frame.oSlot ].ulLastUse = ++m_ulCrossGpuFrames;
+                m_CrossGpuSlots[ *frame.oSlot ].ulCopyPoint = frame.ulPoint;
+            }
+
+            if ( m_bCrossGpuSyncobj && !ImportAcquirePoint( oSubmit->nSyncFd, frame.ulPoint ) )
+            {
+                // Already complete (no sync_file) or the import failed: signal the point from here once it is.
+                vulkan_cross_gpu_wait( frame.ulPoint, ~0ull );
+                uint32_t uHandle = m_uAcquireHandle;
+                drmSyncobjTimelineSignal( m_nSyncobjDrmFd, &uHandle, &frame.ulPoint, 1 );
+            }
+            else if ( !m_bCrossGpuSyncobj && oSubmit->nSyncFd >= 0 )
+                close( oSubmit->nSyncFd );
+        }
+
+        if ( !frame.ulPoint )
+        {
+            // Hidden: nothing to wait for.
+            CommitCrossGpu( frame );
+            GetVBlankTimer().UpdateLastDrawTime( get_time_in_nanos() - frame.ulWakeupTime );
+        }
+        else if ( m_bCrossGpuBlock )
+        {
+            vulkan_cross_gpu_wait( frame.ulPoint, ~0ull );
+            CommitCrossGpu( frame );
+            CompleteCrossGpu( frame, get_time_in_nanos() );
+        }
+        else
+        {
+            // With explicit sync the host compositor waits for the image; otherwise the commit
+            // goes out from the main loop once the waiter sees the GPU finish.
+            if ( m_bCrossGpuSyncobj )
+                CommitCrossGpu( frame );
+            const uint64_t ulPoint = frame.ulPoint;
+            m_oCrossGpuPending = std::move( frame );
+            {
+                std::scoped_lock lock( m_CrossGpuWaiterMutex );
+                m_ulCrossGpuWant = ulPoint;
+            }
+            m_CrossGpuWaiterCv.notify_one();
+        }
+
+        GetVBlankTimer().UpdateWasCompositing( true );
+
+        m_pBackend->PollState();
+
+        const uint64_t ulNow = get_time_in_nanos();
+        if ( m_bVisible )
+            m_CrossGpuStats.frame( choice.ePath, choice.pszReason, ulNow - ulStart );
+        if ( ulNow - m_ulCrossGpuStatsStart >= 1'000'000'000ull )
+        {
+            if ( sw.bStats )
+            {
+                const char *pszSync = m_bCrossGpuBlock ? "block" : m_bCrossGpuSyncobj ? "syncobj" : "thread";
+                xdg_log.infof( "%s", m_CrossGpuStats.line( pszSync, vulkan_cross_gpu_queue_desc() ).c_str() );
+            }
+            m_CrossGpuStats = {};
+            m_ulCrossGpuStatsStart = ulNow;
+        }
 
         return 0;
     }
@@ -1567,6 +2194,9 @@ namespace gamescope
             m_oCurrentPlaneState = oState;
         }
 
+        m_bLastPresentAttached = false;
+        const std::optional<SyncPoints> oSyncPoints = std::exchange( m_oSyncPoints, std::nullopt );
+
         if ( oState )
         {
             assert( oState->pBuffer );
@@ -1714,6 +2344,13 @@ namespace gamescope
                 return;
 
             m_bHasAttachedBuffer = true;
+
+            if ( oSyncPoints )
+            {
+                wp_linux_drm_syncobj_surface_v1_set_acquire_point( oSyncPoints->pSurface, oSyncPoints->pAcquire, uint32_t( oSyncPoints->ulAcquire >> 32 ), uint32_t( oSyncPoints->ulAcquire ) );
+                wp_linux_drm_syncobj_surface_v1_set_release_point( oSyncPoints->pSurface, oSyncPoints->pRelease, uint32_t( oSyncPoints->ulRelease >> 32 ), uint32_t( oSyncPoints->ulRelease ) );
+            }
+            m_bLastPresentAttached = true;
 
             wl_surface_attach( m_pSurface, oState->pBuffer, 0, 0 );
             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
@@ -2211,24 +2848,10 @@ namespace gamescope
             return false;
         }
 
+        // Calls DecidePresentation once the device's DRM nodes are known.
         if ( !vulkan_init( vulkan_get_instance(), VK_NULL_HANDLE ) )
         {
             return false;
-        }
-
-        {
-            const std::vector<dev_t> vulkanDevices = vulkan_dev_ids();
-            const ags_dmabuf::Decision decision = ags_dmabuf::decide( getenv( "AGS_STREAMSCOPE_CROSS_GPU" ), m_DmabufFeedback.mainDevice, vulkanDevices );
-            m_bCrossGpu = decision.bCrossGpu;
-            auto devName = []( std::optional<dev_t> oDev ) { return oDev ? std::to_string( major( *oDev ) ) + ":" + std::to_string( minor( *oDev ) ) : std::string( "none" ); };
-            xdg_log.infof( "Presentation: %s, because %s (host main device %s, Vulkan device %s, linux-dmabuf v%u)",
-                m_bCrossGpu ? "cross-GPU (one composited linear image per frame)" : "same GPU (planes as before)",
-                decision.pszReason,
-                devName( m_DmabufFeedback.mainDevice ).c_str(),
-                devName( vulkanDevices.empty() ? std::nullopt : std::optional<dev_t>( vulkanDevices.back() ) ).c_str(),
-                wl_proxy_get_version( (wl_proxy *)m_pLinuxDmabuf ) );
-            if ( m_bCrossGpu && !MainDeviceTakesLinearOutput() )
-                xdg_log.warnf( "The host compositor's main device lists no LINEAR 8-bit format; presenting LINEAR anyway" );
         }
 
         if ( !wlsession_init() )
@@ -2248,6 +2871,31 @@ namespace gamescope
         return true;
     }
 
+    void CWaylandBackend::DecidePresentation()
+    {
+        const std::vector<dev_t> vulkanDevices = vulkan_dev_ids();
+        const ags_dmabuf::Decision decision = ags_dmabuf::decide( getenv( "AGS_STREAMSCOPE_CROSS_GPU" ), m_DmabufFeedback.mainDevice, vulkanDevices );
+        m_bCrossGpu = decision.bCrossGpu;
+        auto devName = []( std::optional<dev_t> oDev ) { return oDev ? std::to_string( major( *oDev ) ) + ":" + std::to_string( minor( *oDev ) ) : std::string( "none" ); };
+        xdg_log.infof( "Presentation: %s, because %s (host main device %s, Vulkan device %s, linux-dmabuf v%u)",
+            m_bCrossGpu ? "cross-GPU (linear images in host memory)" : "same GPU (planes as before)",
+            decision.pszReason,
+            devName( m_DmabufFeedback.mainDevice ).c_str(),
+            devName( vulkanDevices.empty() ? std::nullopt : std::optional<dev_t>( vulkanDevices.back() ) ).c_str(),
+            wl_proxy_get_version( (wl_proxy *)m_pLinuxDmabuf ) );
+        if ( m_bCrossGpu && !MainDeviceTakesLinearOutput() )
+            xdg_log.warnf( "The host compositor's main device lists no LINEAR 8-bit format; presenting LINEAR anyway" );
+        if ( m_bCrossGpu )
+        {
+            const ags_cross_gpu::Switches &sw = ags_cross_gpu::switches();
+            xdg_log.infof( "Cross-GPU switches: copy %s, queue %s, composite %s, sync %s, stats %s",
+                sw.bCopy ? "on" : "off", sw.bTransferQueue ? "transfer" : "general",
+                sw.eComposite == ags_cross_gpu::CompositeTarget::LinearHost ? "linear" : "device",
+                sw.eSync == ags_cross_gpu::Sync::Auto ? "auto" : sw.eSync == ags_cross_gpu::Sync::Thread ? "thread" : "block",
+                sw.bStats ? "on" : "off" );
+        }
+    }
+
     bool CWaylandBackend::PostInit()
     {
         if ( m_pSinglePixelBufferManager )
@@ -2265,7 +2913,8 @@ namespace gamescope
                 return false;
             }
             IBackendFb *pBlackFb = m_pBlackTexture->GetBackendFb();
-            m_BlackFb = pBlackFb ? static_cast<CWaylandFb *>( pBlackFb->EnsureImported() ) : nullptr;
+            // Across GPUs it is never presented, so it never goes to the host compositor.
+            m_BlackFb = pBlackFb ? static_cast<CWaylandFb *>( m_bCrossGpu ? pBlackFb : pBlackFb->EnsureImported() ) : nullptr;
         }
 
         if ( m_BlackFb == nullptr )
@@ -2345,6 +2994,13 @@ namespace gamescope
     }
     bool CWaylandBackend::PollState()
     {
+        // A cross-GPU frame whose GPU work finished goes out now, without waiting for the next present.
+        if ( m_bCrossGpu )
+        {
+            if ( CWaylandConnector *pConnector = m_pFocusConnector )
+                pConnector->FinishCrossGpuFrame( false );
+        }
+
         wl_display_flush( m_pDisplay );
 
         if ( wl_display_prepare_read( m_pDisplay ) == 0 )
@@ -2749,6 +3405,11 @@ namespace gamescope
         else if ( !strcmp( pInterface, zwp_primary_selection_device_manager_v1_interface.name ) )
         {
             m_pPrimarySelectionDeviceManager = (zwp_primary_selection_device_manager_v1 *)wl_registry_bind( pRegistry, uName, &zwp_primary_selection_device_manager_v1_interface, 1u );
+        }
+        else if ( !strcmp( pInterface, wp_linux_drm_syncobj_manager_v1_interface.name ) )
+        {
+            // Explicit sync for the cross-GPU images only; bound here because the registry goes before the mode is known.
+            m_pSyncobjManager = (wp_linux_drm_syncobj_manager_v1 *)wl_registry_bind( pRegistry, uName, &wp_linux_drm_syncobj_manager_v1_interface, 1u );
         }
     }
 

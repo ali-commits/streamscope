@@ -36,6 +36,7 @@
 #include "main.hpp"
 #include "steamcompmgr.hpp"
 #include "log.hpp"
+#include "ags_cross_gpu.hpp"
 #include "Utils/Process.h"
 
 #include "cs_composite_blit.h"
@@ -522,6 +523,22 @@ bool CVulkanDevice::createDevice()
 		m_bSupportsModifiers = false;
 	}
 
+	// Same GPU or another one: decides the queues below.
+	GetBackend()->DecidePresentation();
+	const bool bCrossGpu = GetBackend()->PresentsToOtherGpu();
+	if ( bCrossGpu && ags_cross_gpu::switches().bTransferQueue )
+	{
+		uint32_t uFamilyCount = 0;
+		vk.GetPhysicalDeviceQueueFamilyProperties( physDev(), &uFamilyCount, nullptr );
+		std::vector<VkQueueFamilyProperties> families( uFamilyCount );
+		vk.GetPhysicalDeviceQueueFamilyProperties( physDev(), &uFamilyCount, families.data() );
+		std::vector<uint32_t> flags;
+		for ( const VkQueueFamilyProperties &family : families )
+			flags.push_back( family.queueFlags );
+		if ( std::optional<uint32_t> oFamily = ags_cross_gpu::pick_transfer_family( flags ) )
+			m_copyQueueFamily = *oFamily;
+	}
+
 	{
 		VkPhysicalDeviceVulkan12Features vulkan12Features = {
 			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
@@ -533,6 +550,8 @@ bool CVulkanDevice::createDevice()
 		vk.GetPhysicalDeviceFeatures2( physDev(), &features2 );
 
 		m_bSupportsFp16 = vulkan12Features.shaderFloat16 && features2.features.shaderInt16;
+		// Cross-GPU timestamps on a transfer queue, which cannot reset queries itself.
+		m_bHostQueryReset = bCrossGpu && vulkan12Features.hostQueryReset;
 	}
 
 	{
@@ -550,7 +569,7 @@ bool CVulkanDevice::createDevice()
 		.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_REALTIME_EXT
 	};
 
-	VkDeviceQueueCreateInfo queueCreateInfos[2] = 
+	VkDeviceQueueCreateInfo queueCreateInfos[3] = 
 	{
 		{
 			.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -566,7 +585,16 @@ bool CVulkanDevice::createDevice()
 			.queueCount = 1,
 			.pQueuePriorities = &queuePriorities
 		},
+		{
+			.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+			.queueFamilyIndex = m_copyQueueFamily,
+			.queueCount = 1,
+			.pQueuePriorities = &queuePriorities
+		},
 	};
+	uint32_t uQueueCreateInfoCount = m_queueFamily == m_generalQueueFamily ? 1u : 2u;
+	if ( m_copyQueueFamily != ~0u )
+		queueCreateInfos[ uQueueCreateInfoCount++ ] = queueCreateInfos[ 2 ];
 
 	std::vector< const char * > enabledExtensions;
 
@@ -661,7 +689,7 @@ bool CVulkanDevice::createDevice()
 	VkDeviceCreateInfo deviceCreateInfo = {
 		.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
 		.pNext = &features2,
-		.queueCreateInfoCount = m_queueFamily == m_generalQueueFamily ? 1u : 2u,
+		.queueCreateInfoCount = uQueueCreateInfoCount,
 		.pQueueCreateInfos = queueCreateInfos,
 		.enabledExtensionCount = (uint32_t)enabledExtensions.size(),
 		.ppEnabledExtensionNames = enabledExtensions.data(),
@@ -672,6 +700,7 @@ bool CVulkanDevice::createDevice()
 		.pNext = std::exchange(features2.pNext, &vulkan12Features),
 		.shaderFloat16 = m_bSupportsFp16,
 		.scalarBlockLayout = VK_TRUE,
+		.hostQueryReset = m_bHostQueryReset,
 		.timelineSemaphore = VK_TRUE,
 	};
 
@@ -718,6 +747,11 @@ bool CVulkanDevice::createDevice()
 		m_generalQueue = m_queue;
 	else
 		vk.GetDeviceQueue(device(), m_generalQueueFamily, 0, &m_generalQueue);
+
+	if ( m_copyQueueFamily != ~0u )
+		vk.GetDeviceQueue(device(), m_copyQueueFamily, 0, &m_copyQueue);
+	if ( bCrossGpu )
+		vk_log.infof( "Cross-GPU present copies on %s", m_copyQueue ? "a transfer-only queue" : "the composite queue" );
 
 	return true;
 }
@@ -2206,6 +2240,15 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 
 	assert( imageInfo.format != VK_FORMAT_UNDEFINED );
 
+	// Cross-GPU: the composite queue writes it and the copy queue reads it.
+	const uint32_t uConcurrentFamilies[ 2 ] = { g_device.queueFamily(), g_device.copyQueueFamily() };
+	if ( flags.bConcurrentCopy && g_device.hasSeparateCopyQueue() )
+	{
+		imageInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+		imageInfo.queueFamilyIndexCount = 2;
+		imageInfo.pQueueFamilyIndices = uConcurrentFamilies;
+	}
+
 	std::array<VkFormat, 2> formats = {
 		DRMFormatToVulkan(drmFormat, false),
 		DRMFormatToVulkan(drmFormat, true),
@@ -3504,19 +3547,24 @@ static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
 	outputImageflags.bSampled = true; // for pipewire blits
 	outputImageflags.bOutputImage = true;
 
-	// Another GPU reads what we present: one linear image in host memory per frame, which
-	// that GPU samples without a migration. If the shaders cannot write a linear image,
-	// composite in device memory and copy into the linear one.
-	bool bCrossGpuCopy = false;
+	// Another GPU reads what we present: a ring of linear images in host memory, which that
+	// GPU reads without a migration. Composites go to device memory and are copied into the
+	// ring (default), or the shaders write linear host images that are presented directly
+	// (AGS_STREAMSCOPE_CROSS_GPU_COMPOSITE=linear, when the device can).
+	const bool bCrossGpu = GetBackend()->PresentsToOtherGpu();
 	pOutput->presentImages.clear();
-	if ( GetBackend()->PresentsToOtherGpu() )
+	if ( bCrossGpu )
 	{
-		bCrossGpuCopy = !vulkan_linear_export_supported( pOutput->uOutputFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT );
-		if ( bCrossGpuCopy )
-			outputImageflags.bFlippable = false;
-		else
+		const bool bLinearOutput = ags_cross_gpu::switches().eComposite == ags_cross_gpu::CompositeTarget::LinearHost &&
+			vulkan_linear_export_supported( pOutput->uOutputFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT );
+		if ( bLinearOutput )
 			outputImageflags.bMappable = outputImageflags.bLinear = true;
-		vk_log.infof( "Cross-GPU output: %s", bCrossGpuCopy ? "composite in device memory, copy to a linear host image" : "composite straight into a linear host image" );
+		else
+		{
+			outputImageflags.bFlippable = false;
+			outputImageflags.bConcurrentCopy = true;
+		}
+		vk_log.infof( "Cross-GPU output: %s", bLinearOutput ? "composite straight into a linear host image" : "composite in device memory, copy to a linear host image" );
 	}
 
 	pOutput->outputImages.resize(3); // extra image for partial composition.
@@ -3561,7 +3609,7 @@ static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
 		return false;
 	}
 
-	if ( bCrossGpuCopy )
+	if ( bCrossGpu )
 	{
 		CVulkanTexture::createFlags presentFlags;
 		presentFlags.bFlippable = true;
@@ -4624,6 +4672,8 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 	auto cmdBuffer = pInCommandBuffer ? std::move( pInCommandBuffer ) : g_device.commandBuffer();
 
 	const std::optional<uint32_t> oTimingSlot = CompositeTimingBegin( cmdBuffer.get() );
+	if ( !pOutputOverride && !partial )
+		vulkan_cross_gpu_composite_timestamp( cmdBuffer.get(), false );
 
 	for (uint32_t i = 0; i < EOTF_Count; i++)
 		cmdBuffer->bindColorMgmtLuts(i, frameInfo->shaperLut[i], frameInfo->lut3D[i]);
@@ -4818,9 +4868,9 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 		}
 	}
 
-	// Cross-GPU copy mode: the other GPU reads the linear twin of this output image.
-	if ( !pOutputOverride && !partial && !g_output.presentImages.empty() )
-		cmdBuffer->copyImage( compositeImage, g_output.presentImages[ g_output.nOutImage ] );
+	// Cross-GPU: the composite's share of the present time.
+	if ( !pOutputOverride && !partial )
+		vulkan_cross_gpu_composite_timestamp( cmdBuffer.get(), true );
 
 	if ( oTimingSlot )
 	{
@@ -4934,13 +4984,6 @@ gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool d
 
 
 	return g_output.outputImages[ nOutImage ];
-}
-
-gamescope::Rc<CVulkanTexture> vulkan_get_last_present_image()
-{
-	if ( g_output.presentImages.empty() )
-		return vulkan_get_last_output_image( false, false );
-	return g_output.presentImages[ ( g_output.nOutImage + 2 ) % 3 ];
 }
 
 std::vector<dev_t> vulkan_dev_ids()
@@ -5127,4 +5170,10 @@ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struc
 	g_device.vk.FreeMemory(g_device.device(), bufferMemory, nullptr);
 
 	return pTex;
+}
+
+std::vector<gamescope::OwningRc<CVulkanTexture>> &vulkan_cross_gpu_ring()
+{
+	vulkan_ensure_output_images();
+	return g_output.presentImages;
 }

@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MIT
+#undef NDEBUG
+#include "../src/ags_cross_gpu.hpp"
+
+#include <cassert>
+#include <map>
+#include <string>
+
+using namespace ags_cross_gpu;
+
+// A full-screen opaque game frame in the output's own format.
+static FrameFacts Fullscreen()
+{
+	FrameFacts f;
+	f.uLayerCount = 1;
+	f.bTexture = true;
+	f.uTexWidth = f.uOutWidth = 3840;
+	f.uTexHeight = f.uOutHeight = 2160;
+	f.bScaleOne = f.bOffsetZero = f.bOpacityOne = true;
+	f.bSameFormat = true;
+	f.bTransferSrc = true;
+	f.bSdr = true;
+	return f;
+}
+
+static std::string Reason( FrameFacts f )
+{
+	PathChoice c = choose_path( f );
+	assert( ( c.ePath == Path::Copy ) == ( std::string( c.pszReason ) == "copy" ) );
+	return c.pszReason;
+}
+
+int main()
+{
+	// Switches: defaults, every documented value, unknown values keep the default.
+	{
+		std::map<std::string, std::string> env;
+		auto Get = [&]( const char *pszName ) -> const char * { auto it = env.find( pszName ); return it == env.end() ? nullptr : it->second.c_str(); };
+
+		Switches s = read_switches( Get );
+		assert( s.bCopy && s.bTransferQueue && s.bStats );
+		assert( s.eComposite == CompositeTarget::DeviceThenCopy && s.eSync == Sync::Auto );
+
+		env = { { "AGS_STREAMSCOPE_CROSS_GPU_COPY", "0" }, { "AGS_STREAMSCOPE_CROSS_GPU_QUEUE", "general" },
+		        { "AGS_STREAMSCOPE_CROSS_GPU_COMPOSITE", "linear" }, { "AGS_STREAMSCOPE_CROSS_GPU_SYNC", "thread" },
+		        { "AGS_STREAMSCOPE_CROSS_GPU_STATS", "0" } };
+		s = read_switches( Get );
+		assert( !s.bCopy && !s.bTransferQueue && !s.bStats );
+		assert( s.eComposite == CompositeTarget::LinearHost && s.eSync == Sync::Thread );
+
+		env = { { "AGS_STREAMSCOPE_CROSS_GPU_SYNC", "block" } };
+		assert( read_switches( Get ).eSync == Sync::Block );
+
+		env = { { "AGS_STREAMSCOPE_CROSS_GPU_COPY", "no" }, { "AGS_STREAMSCOPE_CROSS_GPU_SYNC", "fast" }, { "AGS_STREAMSCOPE_CROSS_GPU_QUEUE", "" } };
+		s = read_switches( Get );
+		assert( s.bCopy && s.eSync == Sync::Auto && s.bTransferQueue );
+	}
+
+	// The copy engine: a family with transfer and neither graphics nor compute.
+	{
+		const uint32_t nvidia[] = { k_uQueueGraphics | k_uQueueCompute | k_uQueueTransfer, k_uQueueTransfer, k_uQueueCompute | k_uQueueTransfer, 0x10 /* video */ };
+		assert( pick_transfer_family( nvidia ) == 1u );
+		const uint32_t intel[] = { k_uQueueGraphics | k_uQueueCompute | k_uQueueTransfer, k_uQueueCompute | k_uQueueTransfer };
+		assert( !pick_transfer_family( intel ) );
+		const uint32_t sparse[] = { k_uQueueGraphics | k_uQueueCompute | k_uQueueTransfer, k_uQueueTransfer | 0x8 /* sparse */ };
+		assert( pick_transfer_family( sparse ) == 1u );
+		assert( !pick_transfer_family( {} ) );
+	}
+
+	// Copy only when the composite would write the same pixels.
+	{
+		assert( Reason( Fullscreen() ) == "copy" );
+
+		FrameFacts f = Fullscreen();
+		f.bCopyAllowed = false;
+		assert( Reason( f ) == "copy off" );
+
+		f = Fullscreen();
+		f.pszCompositeReason = "upscale";
+		assert( Reason( f ) == "upscale" );
+
+		f = Fullscreen();
+		f.uLayerCount = 2; // an overlay, a notification, a software cursor
+		assert( Reason( f ) == "layers" );
+		f = Fullscreen();
+		f.uLayerCount = 0;
+		assert( Reason( f ) == "layers" );
+		f = Fullscreen();
+		f.bTexture = false;
+		assert( Reason( f ) == "layers" );
+
+		f = Fullscreen();
+		f.bScaleOne = false;
+		assert( Reason( f ) == "scaled" );
+		f = Fullscreen();
+		f.bOffsetZero = false;
+		assert( Reason( f ) == "scaled" );
+		f = Fullscreen();
+		f.uTexWidth = 1920; // game smaller than the window
+		assert( Reason( f ) == "scaled" );
+		f = Fullscreen();
+		f.uOutHeight = 2000; // window resized, ring not yet remade
+		assert( Reason( f ) == "scaled" );
+
+		f = Fullscreen();
+		f.bSrcAlpha = true;
+		assert( Reason( f ) == "alpha" );
+		f = Fullscreen();
+		f.bDstAlpha = true; // an X byte must not become alpha
+		assert( Reason( f ) == "alpha" );
+		f = Fullscreen();
+		f.bOpacityOne = false;
+		assert( Reason( f ) == "alpha" );
+
+		f = Fullscreen();
+		f.bSameFormat = false; // 10-bit game, 8-bit output; or NV12
+		assert( Reason( f ) == "format" );
+		f = Fullscreen();
+		f.bTransferSrc = false;
+		assert( Reason( f ) == "format" );
+
+		f = Fullscreen();
+		f.bSdr = false; // HDR content or output
+		assert( Reason( f ) == "colour" );
+	}
+
+	// Ring slots: the free one used longest ago; none when all are read or written.
+	{
+		Slot slots[ 3 ] = {};
+		assert( choose_slot( slots ) == 0u );
+
+		slots[ 0 ] = { .bHostHolds = true, .ulLastUse = 3 };  // on screen
+		slots[ 1 ] = { .ulLastUse = 1 };
+		slots[ 2 ] = { .ulLastUse = 2 };
+		assert( choose_slot( slots ) == 1u );
+
+		slots[ 1 ].bGpuBusy = true;
+		assert( choose_slot( slots ) == 2u );
+
+		slots[ 2 ].bHostHolds = true;
+		assert( !choose_slot( slots ) );
+
+		assert( !choose_slot( {} ) );
+	}
+
+	// The log line.
+	{
+		Stats s;
+		assert( s.line( "syncobj", "transfer" ).find( "GPU n/a" ) != std::string::npos );
+
+		s.frame( Path::Copy, "copy", 100'000 );
+		s.frame( Path::Copy, "copy", 300'000 );
+		s.gpu.add( 1'000'000 );
+		s.gpu.add( 3'000'000 );
+		std::string line = s.line( "syncobj", "transfer" );
+		assert( line.find( "path copy, frames 2 (copy 2, composite 0)" ) != std::string::npos );
+		assert( line.find( "GPU mean 2.000 ms max 3.000 ms" ) != std::string::npos );
+		assert( line.find( "CPU mean 0.200 ms max 0.300 ms" ) != std::string::npos );
+		assert( line.find( "sync syncobj, copy queue transfer" ) != std::string::npos );
+
+		s.frame( Path::Composite, "layers", 0 );
+		s.ulDropped = 1;
+		s.ulWaits = 2;
+		line = s.line( "thread", "general" );
+		assert( line.find( "path mixed, frames 3 (copy 2, composite 1, last because layers), dropped 1, waits 2" ) != std::string::npos );
+
+		Stats c;
+		c.frame( Path::Composite, "scaled", 0 );
+		assert( c.line( "block", "general" ).find( "path composite" ) != std::string::npos );
+	}
+
+	return 0;
+}

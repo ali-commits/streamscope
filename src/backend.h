@@ -346,6 +346,8 @@ namespace gamescope
         // The host compositor reads our output on another GPU: present only composited,
         // linear output images, and never hand it client buffers.
         virtual bool PresentsToOtherGpu() const { return false; }
+        // Called once the Vulkan device's DRM nodes are known and before its queues are made.
+        virtual void DecidePresentation() {}
 		inline bool SupportsFormat( uint32_t uDrmFormat ) const
 		{
 			return !this->GetSupportedModifiers( uDrmFormat ).empty();

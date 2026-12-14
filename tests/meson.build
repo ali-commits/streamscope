@@ -53,3 +53,6 @@ test('ags_identity', ags_identity_test)
 
 ags_dmabuf_feedback_test = executable('ags_dmabuf_feedback_test', 'test_ags_dmabuf_feedback.cpp')
 test('ags_dmabuf_feedback', ags_dmabuf_feedback_test)
+
+ags_cross_gpu_test = executable('ags_cross_gpu_test', 'test_ags_cross_gpu.cpp')
+test('ags_cross_gpu', ags_cross_gpu_test)
