@@ -249,24 +249,39 @@ static void wlserver_forget_content_surface( struct wlr_surface *pSurface )
 	}
 }
 
+static void xdg_toplevel_apply_state( struct wlr_xdg_toplevel *toplevel );
+
 void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	wlr_surface->current.committed = 0;
 
 	wlserver_x11_surface_info *wlserver_x11_surface_info = get_wl_surface_info(wlr_surface)->x11_surface;
 	wlserver_xdg_surface_info *wlserver_xdg_surface_info = get_wl_surface_info(wlr_surface)->xdg_surface;
 
+	// An unmapped surface needs a new initial configure before it maps again, which wlroots
+	// does not send (ported from upstream 327bf60). Wine unmaps a hidden window's toplevel.
 	if ( wlserver_xdg_surface_info )
 	{
-		if ( !wlserver_xdg_surface_info->bDoneConfigure )
+		if ( wlserver_xdg_surface_info->xdg_surface )
 		{
-			if ( wlserver_xdg_surface_info->xdg_surface )
-				wlr_xdg_surface_schedule_configure( wlserver_xdg_surface_info->xdg_surface );
-
-			if ( wlserver_xdg_surface_info->layer_surface )
-				wlr_layer_surface_v1_configure( wlserver_xdg_surface_info->layer_surface, g_nNestedWidth, g_nNestedHeight );
-
-			wlserver_xdg_surface_info->bDoneConfigure = true;
+			wlserver_xdg_surface_info->nSurfaceWidth = wlr_surface->current.width;
+			wlserver_xdg_surface_info->nSurfaceHeight = wlr_surface->current.height;
+			if ( !wlserver_xdg_surface_info->override_surface )
+			{
+				wlserver_xdg_surface_info->nBufferWidth = wlr_surface->current.buffer_width;
+				wlserver_xdg_surface_info->nBufferHeight = wlr_surface->current.buffer_height;
+			}
 		}
+
+		if ( wlserver_xdg_surface_info->xdg_surface && wlserver_xdg_surface_info->xdg_surface->initial_commit )
+		{
+			// The reset on unmap also dropped the toplevel's fullscreen or maximized state.
+			if ( struct wlr_xdg_toplevel *toplevel = wlr_xdg_toplevel_try_from_wlr_surface( wlr_surface ) )
+				xdg_toplevel_apply_state( toplevel );
+			wlr_xdg_surface_schedule_configure( wlserver_xdg_surface_info->xdg_surface );
+		}
+
+		if ( wlserver_xdg_surface_info->layer_surface && wlserver_xdg_surface_info->layer_surface->initial_commit )
+			wlr_layer_surface_v1_configure( wlserver_xdg_surface_info->layer_surface, g_nNestedWidth, g_nNestedHeight );
 	}
 
 	// Committing without buffer state is valid and commits the same buffer again.
@@ -316,6 +331,8 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 
 		if ( pContent == wlr_surface )
 		{
+			pOwner->nBufferWidth = wlr_surface->current.buffer_width;
+			pOwner->nBufferHeight = wlr_surface->current.buffer_height;
 			wlserver_xdg_commit( std::move( entry ) );
 		}
 		else

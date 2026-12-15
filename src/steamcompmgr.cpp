@@ -2414,6 +2414,20 @@ bool MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 	int32_t sourceWidth = window->GetGeometry().nWidth;
 	int32_t sourceHeight = window->GetGeometry().nHeight;
 
+	// Compositing scales a native window by its buffer size (ported from upstream e84fdf0).
+	if ( window->type == steamcompmgr_win_type_t::XDG && sourceWidth > 0 && sourceHeight > 0 )
+	{
+		const int32_t nBufferWidth = window->xdg().surface.nBufferWidth;
+		const int32_t nBufferHeight = window->xdg().surface.nBufferHeight;
+		if ( nBufferWidth > 0 && nBufferHeight > 0 )
+		{
+			winX = winX * nBufferWidth / sourceWidth;
+			winY = winY * nBufferHeight / sourceHeight;
+			sourceWidth = nBufferWidth;
+			sourceHeight = nBufferHeight;
+		}
+	}
+
 	bool isFocusWindow = (window == m_ctx->focus.focusWindow);
 	// AGS: paint_window sizes and centres the focus window from its committed buffer, which
 	// for a bypassed child (a 1920 game in a 2412 toplevel) is not the X geometry; match it.
@@ -5639,7 +5653,7 @@ determine_and_apply_focus( global_focus_t *pFocus )
 				wlserver_lock();
 
 				wlserver_clear_dropdowns();
-				if ( win_surface( pFocus->overrideWindow ) != nullptr )
+				if ( win_surface( pFocus->overrideWindow ) != nullptr && pFocus->overrideWindow->type == steamcompmgr_win_type_t::XWAYLAND )
 				{
 					// Relative to the focus window's origin, matching the cursor's coordinate space.
 					int32_t nBaseX = pFocus->focusWindow ? pFocus->focusWindow->GetGeometry().nX : 0;
