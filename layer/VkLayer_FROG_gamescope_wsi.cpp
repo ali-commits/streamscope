@@ -677,8 +677,12 @@ namespace GamescopeWSILayer {
                 markedToplevel = own;
               }
             }
-            contentWindow = own;
-            return true;
+            // Unmarked (the atom failed), Wine's black blits would cover an SDR frame: keep the
+            // Xwayland path for SDR then, as before; HDR redirects either way.
+            if (markedToplevel == own || hdrOutput || hdrColorspace) {
+              contentWindow = own;
+              return true;
+            }
           }
         }
         if (!hdrColorspace) {
