@@ -1,5 +1,6 @@
 #include "ags_identity.hpp"
 #include "ags_ready.hpp"
+#include "ags_wine_wayland.hpp"
 #include <xkbcommon/xkbcommon-keysyms.h>
 #define _GNU_SOURCE 1
 
@@ -48,6 +49,8 @@
 #include <wlr/types/wlr_pointer_constraints_v1.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_subcompositor.h>
+#include <wlr/types/wlr_viewporter.h>
 #include <wlr/util/region.h>
 #include "wlr_end.hpp"
 
@@ -1843,6 +1846,12 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
 	if ( cv_drm_debug_disable_explicit_sync && iface->name == "wp_linux_drm_syncobj_manager_v1"sv )
 		return false;
 
+	bool bXwaylandClient = false;
+	for ( const auto &pServer : wlserver.wlr.xwayland_servers )
+		bXwaylandClient |= pServer && pServer->get_client() == client;
+	if ( !ags_wine_wayland::expose_global( iface->name, bXwaylandClient ) )
+		return false;
+
 	if (strcmp(iface->name, wl_output_interface.name) != 0)
 		return true;
 
@@ -2369,6 +2378,13 @@ bool wlserver_init( void ) {
 	wl_signal_add(&wlserver.constraints->events.new_constraint, &wlserver.new_pointer_constraint);
 
 	wlr_data_device_manager_create(wlserver.display);
+
+	// AGS: Wine's Wayland driver refuses to start without these two.
+	if ( !wlr_subcompositor_create( wlserver.display ) || !wlr_viewporter_create( wlserver.display ) )
+	{
+		wl_log.errorf( "Unable to create the subcompositor or viewporter interface" );
+		return false;
+	}
 
 	wlserver.xdg_shell = wlr_xdg_shell_create(wlserver.display, 3);
 	if (!wlserver.xdg_shell)

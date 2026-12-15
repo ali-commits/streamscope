@@ -61,3 +61,6 @@ test('ags_cross_gpu', ags_cross_gpu_test)
 
 ags_follow_window_test = executable('ags_follow_window_test', 'test_ags_follow_window.cpp')
 test('ags_follow_window', ags_follow_window_test)
+
+ags_wine_wayland_test = executable('ags_wine_wayland_test', 'test_ags_wine_wayland.cpp')
+test('ags_wine_wayland', ags_wine_wayland_test)
