@@ -2793,11 +2793,8 @@ namespace gamescope
         static uint32_t s_uGlobalFractionalScale = 120;
         if ( s_uGlobalFractionalScale != uScale )
         {
-            if ( m_bHasRecievedScale && !ags_remote::RemoteOwnsOutput() )
-            {
-                g_nOutputWidth  = ( g_nOutputWidth  * uScale ) / m_uFractionalScale;
-                g_nOutputHeight = ( g_nOutputHeight * uScale ) / m_uFractionalScale;
-            }
+            if ( m_bHasRecievedScale )
+                ags_remote::ScaleWindowSize( g_nOutputWidth, g_nOutputHeight, uScale, m_uFractionalScale );
 
             s_uGlobalFractionalScale = uScale;
             bDirty = true;

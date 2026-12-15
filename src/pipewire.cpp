@@ -399,6 +399,9 @@ static void stream_handle_state_changed(void *data, enum pw_stream_state old_str
 		state->seq = 0;
 		break;
 	case PW_STREAM_STATE_STREAMING:
+		// A stop that timed out keeps capture off until the thread exits.
+		if (s_bStopRequested)
+			break;
 		state->capture_generation.fetch_add(1);
 		state->streaming = true;
 		break;
@@ -857,6 +860,10 @@ bool init_pipewire(const char *remote)
 	}
 	pw_loop_leave(state->loop);
 
+	if (ret == -ETIMEDOUT) {
+		pwr_log.errorf("remote node not ready within 2 s");
+		return false;
+	}
 	if (ret < 0) {
 		pwr_log.errorf("pw_loop_iterate failed");
 		return false;

@@ -3322,9 +3322,11 @@ static bool ags_export_cursor( global_focus_t *pFocus, steamcompmgr_win_t *fit, 
 	return bApart && ags_cursor::Available();
 }
 
+// File scope so an ended AGS_REMOTE can free it (paint_pipewire does not run again under on-demand).
+static struct pipewire_buffer *s_pPipewireBuffer = nullptr;
+
 static bool paint_pipewire(bool fromReady = false)
 {
-	static struct pipewire_buffer *s_pPipewireBuffer = nullptr;
 
 	// If the stream stopped/changed, and the underlying pw_buffer was thus
 	// destroyed, then destroy this buffer and grab a new one.
@@ -7547,8 +7549,13 @@ static void ags_remote_apply_xwayland_mode()
 	hasRepaint = true;
 }
 
-static void ags_remote_delete_property( xwayland_ctx_t *ctx )
+// Deletes the value Streamscope handled (seq); a newer one the host set meanwhile stays, and its
+// notify follows. X has no compare-and-delete, so the host also waits for the delete (STREAMSCOPE.md).
+static void ags_remote_delete_property( xwayland_ctx_t *ctx, uint32_t seq )
 {
+	const ags_remote::Parsed now = ags_remote::parse( get_string_prop( ctx, ctx->root, ctx->atoms.agsRemote ) );
+	if ( !now.clear && now.request.seq != seq )
+		return;
 	XDeleteProperty( ctx->dpy, ctx->root, ctx->atoms.agsRemote );
 	XFlush( ctx->dpy );
 }
@@ -7562,8 +7569,12 @@ static void ags_remote_end( xwayland_ctx_t *ctx, const char *result, bool bDelet
 	if ( result )
 		ags_ready::emit_remote( "remote seq=%u result=%s\n", s_AgsRemote.seq, result );
 	ags_ready::close_remote();
-	if ( stop_pipewire() && !ags_remote::capture_on_demand() && !init_pipewire() )
-		xwm_log.errorf( "AGS_REMOTE: the session PipeWire node did not come back" );
+	// Remotes run only under on-demand: no session node to make again.
+	if ( stop_pipewire() && s_pPipewireBuffer && s_pPipewireBuffer->IsStale() )
+	{
+		pipewire_destroy_buffer( s_pPipewireBuffer );
+		s_pPipewireBuffer = nullptr;
+	}
 
 	ags_remote::Mode window;
 	bool bRestore;
@@ -7575,10 +7586,11 @@ static void ags_remote_end( xwayland_ctx_t *ctx, const char *result, bool bDelet
 	}
 	if ( bRestore )
 		ags_remote_apply_xwayland_mode();
+	const uint32_t seq = s_AgsRemote.seq;
 	s_bAgsRemote = false;
 	s_AgsRemote = {};
 	if ( bDeleteProperty )
-		ags_remote_delete_property( ctx );
+		ags_remote_delete_property( ctx, seq );
 	xwm_log.infof( "AGS_REMOTE %s: window output %ux%u", result ? result : "ended", g_nOutputWidth, g_nOutputHeight );
 }
 
@@ -7591,7 +7603,7 @@ static void ags_remote_refuse( xwayland_ctx_t *ctx, const ags_remote::Request &r
 	if ( s_bAgsRemote )
 		ags_remote_end( ctx, nullptr, false );
 	ags_ready::close_remote();
-	ags_remote_delete_property( ctx );
+	ags_remote_delete_property( ctx, request.seq );
 }
 
 static void ags_remote_begin( xwayland_ctx_t *ctx, const ags_remote::Request &request )
@@ -7606,39 +7618,48 @@ static void ags_remote_begin( xwayland_ctx_t *ctx, const ags_remote::Request &re
 	}
 	if ( !ags_ready::connect_remote( request.events.c_str() ) )
 		return ags_remote_refuse( ctx, request, "events" );
+	const uint64_t ulStart = get_time_in_nanos();
 	if ( !stop_pipewire() )
 		return ags_remote_refuse( ctx, request, "pipewire" );
 
+	// Before the mode: the focus pass that follows hides the window before it shows the device's size.
+	s_bAgsRemote = true;
+	s_AgsRemote = request;
 	{
 		std::lock_guard lock( ags_remote::g_OutputMutex );
 		const ags_remote::Mode current{ g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh, g_nNestedRefresh, g_nNestedWidth, g_nNestedHeight };
 		ags_remote_write_mode( ags_remote::g_Output.Begin( current, request ) );
 	}
 	ags_remote_apply_xwayland_mode();
-	s_bAgsRemote = true;
-	s_AgsRemote = request;
 
 	// After the mode: the capture node starts at the device's size.
-	if ( !init_pipewire( request.pipewire.c_str() ) )
+	const bool bNode = init_pipewire( request.pipewire.c_str() );
+	// The compositor thread composites nothing during stop and init.
+	const uint64_t ulTakeOverMs = ( get_time_in_nanos() - ulStart ) / 1'000'000;
+	if ( !bNode )
+	{
+		xwm_log.errorf( "AGS_REMOTE seq %u: no node after %llu ms", request.seq, (unsigned long long)ulTakeOverMs );
 		return ags_remote_refuse( ctx, request, "pipewire" );
+	}
 
 	ags_ready::emit_remote( "remote seq=%u result=connected node=%u width=%u height=%u refresh=%d\n",
 	                        request.seq, get_pipewire_stream_node_id(), g_nOutputWidth, g_nOutputHeight,
 	                        gamescope::ConvertmHzToHz( g_nOutputRefresh ) );
-	xwm_log.infof( "AGS_REMOTE seq %u: output %ux%u refresh %d mHz game %dx%d, node %u",
+	xwm_log.infof( "AGS_REMOTE seq %u: output %ux%u refresh %d mHz game %dx%d, node %u, take-over %llu ms",
 	               request.seq, g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh, g_nNestedWidth, g_nNestedHeight,
-	               get_pipewire_stream_node_id() );
+	               get_pipewire_stream_node_id(), (unsigned long long)ulTakeOverMs );
 }
 
 static void ags_remote_property( xwayland_ctx_t *ctx )
 {
 	const ags_remote::Parsed parsed = ags_remote::parse( get_string_prop( ctx, ctx->root, ctx->atoms.agsRemote ) );
+	const char *reason = ags_remote::refusal( parsed, ags_remote::capture_on_demand() );
 	if ( parsed.clear )
 		ags_remote_end( ctx, "cleared", false );
-	else if ( parsed.reason )
+	else if ( reason )
 	{
 		ags_remote_end( ctx, "cleared", false );
-		ags_remote_refuse( ctx, parsed.request, parsed.reason );
+		ags_remote_refuse( ctx, parsed.request, reason );
 	}
 	else
 		ags_remote_begin( ctx, parsed.request );
@@ -11878,7 +11899,8 @@ steamcompmgr_main(int argc, char **argv)
 		// Drive on vblank, not the timer: under VRR the timer starves (page flips re-arm it).
 		if ( vblank && pipewire_is_streaming() )
 			paint_pipewire();
-		if ( s_bAgsRemote && pipewire_lost() )
+		// Lost: the graph ended, or the host closed the events socket (it exited or dropped the remote).
+		if ( s_bAgsRemote && ( pipewire_lost() || ags_ready::remote_hung_up() ) )
 			ags_remote_end( root_ctx, "lost", true );
 #endif
 

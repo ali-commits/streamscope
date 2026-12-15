@@ -184,6 +184,16 @@ namespace ags_remote
 			return false;
 		}
 
+		// The window's fractional scale went from den to num: a remote keeps the remembered size in step.
+		bool WindowScale( uint32_t num, uint32_t den )
+		{
+			if ( !m_bRemote )
+				return true;
+			m_Window.width = m_Window.width * num / den;
+			m_Window.height = m_Window.height * num / den;
+			return false;
+		}
+
 		bool WindowRefresh( int refresh_mhz )
 		{
 			if ( !m_bRemote )
@@ -232,10 +242,14 @@ namespace ags_remote
 		return true;
 	}
 
-	inline bool RemoteOwnsOutput()
+	template <typename T>
+	inline void ScaleWindowSize( T &width, T &height, uint32_t num, uint32_t den )
 	{
 		std::lock_guard lock( g_OutputMutex );
-		return g_Output.Remote();
+		if ( !g_Output.WindowScale( num, den ) )
+			return;
+		width = width * num / den;
+		height = height * num / den;
 	}
 
 	// AGS_CAPTURE_ON_DEMAND=1: no capture node until AGS_REMOTE asks for one.
@@ -247,5 +261,14 @@ namespace ags_remote
 			return env && strcmp( env, "1" ) == 0;
 		}();
 		return s_bOnDemand;
+	}
+
+	// The refusal reason, or null. A remote only runs under AGS_CAPTURE_ON_DEMAND=1: otherwise the
+	// session node a stream is reading would be torn down by any X client.
+	inline const char *refusal( const Parsed &parsed, bool bOnDemand )
+	{
+		if ( parsed.clear || parsed.reason )
+			return parsed.reason;
+		return bOnDemand ? nullptr : "on-demand";
 	}
 }

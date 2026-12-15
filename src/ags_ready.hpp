@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -96,7 +97,8 @@ namespace ags_ready
 		write_line(remote_fd, format, args...);
 	}
 
-	// Connects to a listening SOCK_STREAM Unix socket; writes never block.
+	// Connects to a listening SOCK_STREAM Unix socket; neither the connect (a full backlog fails
+	// with EAGAIN) nor the writes block.
 	inline bool connect_remote(const char *path)
 	{
 		sockaddr_un address{};
@@ -104,17 +106,25 @@ namespace ags_ready
 		if (strlen(path) >= sizeof(address.sun_path))
 			return false;
 		strcpy(address.sun_path, path);
-		int socket_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		int socket_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 		if (socket_fd < 0)
 			return false;
-		if (connect(socket_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) ||
-		    fcntl(socket_fd, F_SETFL, fcntl(socket_fd, F_GETFL) | O_NONBLOCK))
+		if (connect(socket_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)))
 		{
 			close(socket_fd);
 			return false;
 		}
 		remote_fd = socket_fd;
 		return true;
+	}
+
+	// The host closed its end (it exited or dropped the remote).
+	inline bool remote_hung_up()
+	{
+		if (remote_fd < 0)
+			return false;
+		pollfd entry{remote_fd, POLLRDHUP, 0};
+		return poll(&entry, 1, 0) > 0 && (entry.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL));
 	}
 
 	inline void close_remote()

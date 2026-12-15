@@ -187,7 +187,7 @@ clears it again; while it is never set nothing below runs.
 
 | Variable | Effect |
 | --- | --- |
-| `AGS_CAPTURE_ON_DEMAND` | `1`: no PipeWire node at startup (no session graph client, no PipeWire thread). One is made only while `AGS_REMOTE` is set. AGS sets it for local play. Unset keeps the startup node on the session graph |
+| `AGS_CAPTURE_ON_DEMAND` | `1`: no PipeWire node at startup (no session graph client, no PipeWire thread). One is made only while `AGS_REMOTE` is set. AGS sets it for local play. Unset keeps the startup node on the session graph and refuses `AGS_REMOTE` |
 
 `AGS_REMOTE` is an 8-bit `STRING` or `UTF8_STRING`, one line of space separated `key=value`
 tokens, any order, each key once, nothing else:
@@ -212,23 +212,28 @@ changes are only remembered, and `AGS_OUTPUT_MODE` keeps working (its `output-mo
 to `events`). The same value again does nothing; a new value moves the capture to the new graph and
 socket and keeps the window hidden.
 
-Clear (`xprop -root -remove AGS_REMOTE`, or an empty value): the node is dropped (and the startup
-node made again on the session graph unless `AGS_CAPTURE_ON_DEMAND=1`), the window's last
-configured size and refresh and the game size from before are applied again, and the window shows.
+Clear (`xprop -root -remove AGS_REMOTE`, or an empty value): the node is dropped, the window's
+last configured size and refresh and the game size from before are applied again, and the window
+shows.
 
-Streamscope deletes the property itself after a refusal and when the PipeWire connection ends on
-its own (graph gone or stream error), so the game is back in its window. It is never left hidden
-without a working capture node.
+Streamscope deletes the property itself after a refusal and when the remote is lost: the PipeWire
+connection ends on its own (graph gone or stream error) or the host closes `events`. The game is
+then back in its window; it is never left hidden without a working capture node. It deletes only
+the value it handled (same `seq`), but X has no compare-and-delete: after `refused` or `lost`, wait
+for the property to disappear before setting a new `seq`.
+
+Taking over stops the old node and makes the new one on the compositor thread, which composites
+nothing meanwhile (at most about 4 s; the `AGS_REMOTE seq` log line gives the time taken).
 
 Lines on `events`, in the `AGS_EVENT_FD` format (one write each, at most 127 bytes):
 
 | Line | When |
 | --- | --- |
 | `remote seq=<n> result=connected node=<id> width=<W> height=<H> refresh=<Hz>` | the node exists on `pipewire` |
-| `remote seq=<n> result=refused:<reason>` | `format` (bad value), `events` (no connection, so not seen), `pipewire` (no node within 2 s) |
+| `remote seq=<n> result=refused:<reason>` | `format` (bad value), `on-demand` (`AGS_CAPTURE_ON_DEMAND=1` not set), `events` (no connection, so not seen), `pipewire` (no node within 2 s) |
 | `remote seq=<n> result=replaced` | to the old socket, when a new value takes over |
 | `remote seq=<n> result=cleared` | the property was cleared, or a bad value ended a running remote |
-| `remote seq=<n> result=lost` | the PipeWire connection ended; the window is back |
+| `remote seq=<n> result=lost` | the PipeWire connection ended (or the host closed `events`, so not seen); the window is back |
 | `output-mode seq=...` | as on `AGS_EVENT_FD`, for `AGS_OUTPUT_MODE` with a sequence |
 
 Tests: `tests/test_ags_remote.cpp` (format and output ownership). The set and clear cycle against a

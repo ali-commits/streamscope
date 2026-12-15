@@ -13,6 +13,12 @@ static bool refused( std::string_view text )
 	return !p.clear && p.reason && std::string_view( p.reason ) == "format";
 }
 
+static bool remote_owns_output()
+{
+	std::lock_guard lock( g_OutputMutex );
+	return g_Output.Remote();
+}
+
 int main()
 {
 	// Clear: unset, empty or blank.
@@ -61,6 +67,15 @@ int main()
 	assert( refused( "seq=1 events=/e pipewire=/" + std::string( 107, 'a' ) + " mode=1920x1080@60" ) );
 	assert( !parse( "seq=1 events=/e pipewire=/" + std::string( 106, 'a' ) + " mode=1920x1080@60" ).reason );
 
+	// A remote runs only under AGS_CAPTURE_ON_DEMAND=1; clears and format refusals are unchanged.
+	{
+		const Parsed ok = parse( "seq=1 events=/e pipewire=/p mode=1920x1080@60" );
+		assert( !refusal( ok, true ) );
+		assert( std::string_view( refusal( ok, false ) ) == "on-demand" );
+		assert( !refusal( parse( "" ), false ) );
+		assert( std::string_view( refusal( parse( "seq=1" ), true ) ) == "format" );
+	}
+
 	// Output ownership: no remote applies window sizes at once.
 	{
 		Output o;
@@ -80,6 +95,9 @@ int main()
 		assert( o.Remote() );
 		assert( !o.WindowSize( 1920, 1080 ) );
 		assert( !o.WindowRefresh( 60000 ) );
+		// A fractional scale change keeps the remembered size in step (120 -> 180 is 1.5x).
+		assert( !o.WindowScale( 180, 120 ) );
+		assert( !o.WindowScale( 120, 180 ) );
 		// A second remote (another device) keeps the window's mode.
 		const Request tv = parse( "seq=2 events=/e pipewire=/p mode=3840x2160@60 game=1920x1080" ).request;
 		assert( ( o.Begin( applied, tv ) == Mode{ 3840, 2160, 60000, 60000, 1920, 1080 } ) );
@@ -88,18 +106,31 @@ int main()
 		assert( ( back == Mode{ 1920, 1080, 60000, 0, 2560, 1440 } ) );
 		assert( !o.Remote() );
 		assert( o.WindowSize( 800, 600 ) );
+		assert( o.WindowRefresh( 144000 ) );
+		assert( o.WindowScale( 180, 120 ) );
 	}
-	// The shared writers.
+	{
+		Output o;
+		o.Begin( Mode{ 1000, 600, 60000, 0, 1000, 600 }, parse( "seq=1 events=/e pipewire=/p mode=100x100@30" ).request );
+		assert( !o.WindowScale( 180, 120 ) );
+		Mode back;
+		assert( o.End( back ) && back.width == 1500 && back.height == 900 );
+	}
+	// The shared writers. The hard rule: with no remote, every window write goes through unchanged.
 	{
 		uint32_t w = 10, h = 20;
 		int hz = 60000;
 		assert( SetWindowSize( w, h, 30u, 40u ) && w == 30 && h == 40 );
 		assert( SetWindowRefresh( hz, 120000 ) && hz == 120000 );
+		ScaleWindowSize( w, h, 180, 120 );
+		assert( w == 45 && h == 60 );
+		ScaleWindowSize( w, h, 120, 180 );
+		assert( w == 30 && h == 40 );
 		{
 			std::lock_guard lock( g_OutputMutex );
 			g_Output.Begin( Mode{ w, h, hz, 0, 30, 40 }, parse( "seq=1 events=/e pipewire=/p mode=100x100@30" ).request );
 		}
-		assert( RemoteOwnsOutput() );
+		assert( remote_owns_output() );
 		assert( !SetWindowSize( w, h, 50u, 60u ) && w == 30 && h == 40 );
 		assert( !SetWindowRefresh( hz, 90000 ) && hz == 120000 );
 		Mode back;
@@ -108,6 +139,10 @@ int main()
 			assert( g_Output.End( back ) );
 		}
 		assert( back.width == 50 && back.height == 60 && back.refresh_mhz == 90000 );
+		// After End the window owns the output again.
+		assert( !remote_owns_output() );
+		assert( SetWindowSize( w, h, 70u, 80u ) && w == 70 && h == 80 );
+		assert( SetWindowRefresh( hz, 144000 ) && hz == 144000 );
 	}
 	return 0;
 }
