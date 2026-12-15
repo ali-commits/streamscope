@@ -11,7 +11,9 @@ struct pipewire_state {
 	struct pw_loop *loop;
 	struct pw_context *context;
 	struct pw_core *core;
-	bool running;
+	std::atomic<bool> running;
+	// AGS_REMOTE: the compositor thread, not the PipeWire thread, destroys the objects.
+	bool owner_destroys;
 
 	struct pw_stream *stream;
 	uint32_t stream_node_id;
@@ -73,7 +75,12 @@ struct pipewire_buffer {
 #define AGS_META_HEADER_FLAG_SOURCE_HDR (1u << 16)
 #define AGS_SEQ_SOURCE_HDR (1ull << 62)
 
-bool init_pipewire(void);
+// remote: an AGS_REMOTE PipeWire socket; connecting waits at most 2 s and stop_pipewire tears it down.
+bool init_pipewire(const char *remote = nullptr);
+// From the compositor thread: stop the PipeWire thread and release every object and buffer.
+bool stop_pipewire(void);
+// A remote connection ended without stop_pipewire (graph gone or stream error).
+bool pipewire_lost(void);
 uint32_t get_pipewire_stream_node_id(void);
 struct pipewire_buffer *dequeue_pipewire_buffer(void);
 bool pipewire_is_streaming();

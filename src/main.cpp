@@ -27,6 +27,7 @@
 
 #include "main.hpp"
 #include "ags_cursor.hpp"
+#include "ags_remote.hpp"
 #include "steamcompmgr.hpp"
 #include "rendervulkan.hpp"
 #include "wlserver.hpp"
@@ -1112,7 +1113,8 @@ int main(int argc, char **argv)
 		setenv("WAYLAND_DISPLAY", wlserver_get_wl_display_name(), 1);
 
 #if HAVE_PIPEWIRE
-	if ( !init_pipewire() )
+	// AGS_CAPTURE_ON_DEMAND=1 (local play): no capture node until AGS_REMOTE asks for one.
+	if ( !ags_remote::capture_on_demand() && !init_pipewire() )
 	{
 		fprintf( stderr, "Warning: failed to setup PipeWire, screen capture won't be available\n" );
 	}

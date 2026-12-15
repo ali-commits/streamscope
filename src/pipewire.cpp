@@ -9,6 +9,9 @@
 #include <string.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -30,6 +33,13 @@ static const char *ags_pts_origin() {
 
 static struct pipewire_state pipewire_state = { .stream_node_id = SPA_ID_INVALID };
 static int nudgePipe[2] = { -1, -1 };
+
+// AGS_REMOTE: lets the compositor thread wait for the PipeWire thread to exit.
+static std::mutex s_threadMutex;
+static std::condition_variable s_threadExited;
+static bool s_bThreadLive = false;
+static std::atomic<bool> s_bStopRequested{false};
+static std::atomic<bool> s_bLost{false};
 
 // Pending buffer for PipeWire → steamcompmgr
 static std::atomic<struct pipewire_buffer *> out_buffer;
@@ -692,6 +702,22 @@ enum pipewire_event_type {
 	EVENT_COUNT // keep last
 };
 
+static void destroy_pipewire_objects(struct pipewire_state *state)
+{
+	if (state->stream)
+		pw_stream_destroy(state->stream);
+	if (state->core)
+		pw_core_disconnect(state->core);
+	if (state->context)
+		pw_context_destroy(state->context);
+	if (state->loop)
+		pw_loop_destroy(state->loop);
+	state->stream = nullptr;
+	state->core = nullptr;
+	state->context = nullptr;
+	state->loop = nullptr;
+}
+
 static void run_pipewire(struct pipewire_state *state)
 {
 	pthread_setname_np( pthread_self(), "gamescope-pw" );
@@ -737,15 +763,26 @@ static void run_pipewire(struct pipewire_state *state)
 	}
 
 	pwr_log.infof("exiting");
-	pw_stream_destroy(state->stream);
-	pw_core_disconnect(state->core);
-	pw_context_destroy(state->context);
-	pw_loop_destroy(state->loop);
+	if (state->owner_destroys) {
+		state->streaming = false;
+		if (!s_bStopRequested)
+			s_bLost = true;
+	} else {
+		destroy_pipewire_objects(state);
+	}
+	{
+		std::lock_guard lock(s_threadMutex);
+		s_bThreadLive = false;
+	}
+	s_threadExited.notify_all();
 }
 
-bool init_pipewire(void)
+bool init_pipewire(const char *remote)
 {
 	struct pipewire_state *state = &pipewire_state;
+	state->owner_destroys = remote != nullptr;
+	s_bStopRequested = false;
+	s_bLost = false;
 
 	pw_init(nullptr, nullptr);
 
@@ -766,7 +803,8 @@ bool init_pipewire(void)
 		return false;
 	}
 
-	state->core = pw_context_connect(state->context, nullptr, 0);
+	state->core = pw_context_connect(state->context,
+		remote ? pw_properties_new(PW_KEY_REMOTE_NAME, remote, nullptr) : nullptr, 0);
 	if (!state->core) {
 		pwr_log.errorf("pw_context_connect failed");
 		return false;
@@ -806,10 +844,16 @@ bool init_pipewire(void)
 	state->running = true;
 	ret = 0;
 	pw_loop_enter(state->loop);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
 	while (state->stream_node_id == SPA_ID_INVALID) {
-		ret = pw_loop_iterate(state->loop, -1);
+		ret = pw_loop_iterate(state->loop, remote ? 100 : -1);
 		if (ret < 0)
 			break;
+		// A remote graph must not hold the compositor thread.
+		if (remote && (!state->running || std::chrono::steady_clock::now() > deadline)) {
+			ret = -ETIMEDOUT;
+			break;
+		}
 	}
 	pw_loop_leave(state->loop);
 
@@ -822,10 +866,61 @@ bool init_pipewire(void)
 	pwr_log.infof("AGS_CAPTURE_PRESENT_ORIGIN=%s", AGS_PRESENT_ORIGIN);
 	pwr_log.infof("stream available on node ID: %u", state->stream_node_id);
 
+	{
+		std::lock_guard lock(s_threadMutex);
+		s_bThreadLive = true;
+	}
 	std::thread thread(run_pipewire, state);
 	thread.detach();
 
 	return true;
+}
+
+bool stop_pipewire(void)
+{
+	struct pipewire_state *state = &pipewire_state;
+	state->streaming = false;
+
+	bool live;
+	{
+		std::lock_guard lock(s_threadMutex);
+		live = s_bThreadLive;
+	}
+	if (live) {
+		s_bStopRequested = true;
+		state->running = false;
+		nudge_pipewire();
+		std::unique_lock lock(s_threadMutex);
+		if (!s_threadExited.wait_for(lock, std::chrono::seconds(2), [] { return !s_bThreadLive; })) {
+			pwr_log.errorf("stop: the PipeWire thread did not exit");
+			return false;
+		}
+	}
+
+	destroy_pipewire_objects(state);
+	// Buffers the compositor had taken are stale now; the one paint_pipewire holds is freed on its next call.
+	for (std::atomic<struct pipewire_buffer *> *slot : { &out_buffer, &in_buffer }) {
+		struct pipewire_buffer *buffer = slot->exchange(nullptr);
+		if (buffer && buffer->IsStale())
+			destroy_buffer(buffer);
+	}
+	for (int &fd : nudgePipe) {
+		if (fd >= 0)
+			close(fd);
+		fd = -1;
+	}
+	state->running = false;
+	state->stream_node_id = SPA_ID_INVALID;
+	state->seq = 0;
+	state->video_info = {};
+	state->gamescope_info = {};
+	s_bLost = false;
+	return true;
+}
+
+bool pipewire_lost(void)
+{
+	return s_bLost;
 }
 
 uint32_t get_pipewire_stream_node_id(void)
@@ -865,6 +960,8 @@ void push_pipewire_buffer(struct pipewire_buffer *buffer)
 
 void nudge_pipewire(void)
 {
+	if (nudgePipe[1] < 0)
+		return;
 	if (write(nudgePipe[1], "\n", 1) < 0)
 		pwr_log.errorf_errno("nudge_pipewire: write failed");
 }
