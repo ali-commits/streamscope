@@ -274,6 +274,17 @@ void wlserver_set_keyboard_layout( const char *pszLayout );
 void wlserver_mousefocus( struct wlr_surface *wlrsurface, int x = 0, int y = 0 );
 void wlserver_clear_dropdowns();
 void wlserver_notify_dropdown( struct wlr_surface *wlrsurface, int nX, int nY );
+struct ClientCursorImage_t
+{
+	std::vector<uint32_t> pixels;
+	int32_t nWidth = 0;
+	int32_t nHeight = 0;
+	int32_t nHotspotX = 0;
+	int32_t nHotspotY = 0;
+};
+// Neither takes wlserver_lock because callers may hold it. Serial 0 means use XFixes.
+uint64_t wlserver_client_cursor_serial();
+ClientCursorImage_t wlserver_client_cursor_image();
 void wlserver_mousemotion( double x, double y, uint32_t time );
 void wlserver_mousehide();
 void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic );

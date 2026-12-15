@@ -126,6 +126,7 @@ private:
 	bool m_dirty;
 	uint64_t m_ulLastConnectorId = 0;
 	uint64_t m_ulImageSerial = 0;
+	uint64_t m_ulClientCursorSerial = 0;
 	std::vector<uint32_t> m_agsPixels;
 	int m_agsWidth = 0, m_agsHeight = 0;
 	bool m_imageEmpty;
