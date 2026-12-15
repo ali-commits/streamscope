@@ -345,6 +345,9 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	else
 	{
 		g_PendingCommits.emplace_back( std::move( entry ) );
+		// Commits wait here for a window that may never come; a growing list holds buffers.
+		if ( g_PendingCommits.size() % 64 == 0 )
+			wl_log.errorf( "%zu commits wait for a window", g_PendingCommits.size() );
 	}
 }
 

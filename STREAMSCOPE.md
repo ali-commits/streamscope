@@ -14,6 +14,7 @@ below each start at Valve's Gamescope 3.17.0 (e6674a98118ca7b098b98a3874b8f195ae
 | `ags/capture-gap` | Copy a single opaque 8-bit game surface into the SDR capture instead of running the blit (same codes, less GPU time); starts at `ags/main`; `AGS_CAPTURE_DIRECT_COPY=0` restores the blit |
 | `fix/centered-fullscreen-child` | WSI: a game's child window at its own mode inside a root-sized fullscreen toplevel flips (HDR, centred) as the toplevel's direct child when nothing else is mapped there; the cursor follows a committed buffer smaller than the window, like the picture; starts at `fix/offscreen-toplevel` |
 | `ags/cross-gpu` | Wayland backend on a host compositor that renders on another GPU: copy engine, explicit sync, per-second log (see Cross-GPU presentation); starts at `ags/main`, includes the `ags/prime-present` prototype |
+| `ags/wine-wayland` | Native Wayland clients, chiefly Wine's Wayland driver (see Native Wayland clients); starts at `ags/cross-gpu` |
 | `ags/game-identity` | Name the window and process after the game AGS runs (see Game identity); starts at `ags/main` |
 
 The integration branch is `ags/main`. Its source integration commit
@@ -123,6 +124,31 @@ waits for the GPU and signals the acquire point itself from then on (logged once
 | `AGS_STREAMSCOPE_CROSS_GPU_SYNC` | `thread` never uses explicit sync; `block` waits for the GPU in the present call (the prototype); default `auto` uses linux-drm-syncobj when the host offers it (not with `COMPOSITE=linear`), else `thread` |
 | `AGS_STREAMSCOPE_CROSS_GPU_STATS` | `0` turns the once-a-second line off |
 | `AGS_STREAMSCOPE_CROSS_GPU_SHARED_RING` | `0` gives copies their own XRGB8888 ring again. Default: when the output format and the copy format are both 32 bpp, copies use the composite ring (3 images instead of 6, about 100 MB less at 4K): each image has a second wl_buffer in the copy format over the same dmabuf, and the copy is a bit-exact `vkCmdCopyImage` into it. Logged as `(shared ring)` on the `Cross-GPU rings:` line |
+
+## Native Wayland clients
+
+Wine's Wayland driver (Proton-Wineland, GE-Proton, proton-cachyos with
+`PROTON_ENABLE_WAYLAND=1`) needs `wl_subcompositor` and `wp_viewporter`, and draws a game's
+GL or Vulkan frames into a subsurface of its `xdg_toplevel`. Streamscope offers both globals.
+Xwayland never sees `wp_viewporter`, which would turn on its resolution-change emulation, so
+X11 games are unchanged. A Wayland client still only reaches Streamscope when the game's
+environment has `WAYLAND_DISPLAY` set to Streamscope's socket (`--expose-wayland`, or
+`GAMESCOPE_WAYLAND_DISPLAY` copied into the game's environment).
+
+- The largest subsurface a toplevel has committed is its content (logged as `Content surface
+  of window`). Its frames are the window's frames: paced, scaled, scanned out and captured
+  like an X11 game's. Frame callbacks reach it. The toplevel's own frames show only while it
+  has no content subsurface. Other subsurfaces are not painted; their buffers go straight back.
+- A toplevel that asks for fullscreen or maximized is configured at the size of the `wl_output`
+  it sees (server 0's, the nested size), again when that size changes, and again after a re-map.
+- The window's size is its surface size; the cursor maps the pointer onto the painted buffer.
+- The cursor a client sets with `wl_pointer.set_cursor` is shown while it has pointer focus.
+- `N commits wait for a window` (every 64) means commits from a surface that belongs to no
+  window pile up.
+
+Not done: painting more than one surface per window (launchers with a GDI picture beside a
+GL child, video overlays), the viewport source box (the content buffer is scaled by
+Streamscope's own fit), popups for pointer input, HDR for Wayland surfaces in the WSI layer.
 
 ## Upstream candidates
 
