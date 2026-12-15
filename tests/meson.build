@@ -64,3 +64,6 @@ test('ags_follow_window', ags_follow_window_test)
 
 ags_wine_wayland_test = executable('ags_wine_wayland_test', 'test_ags_wine_wayland.cpp')
 test('ags_wine_wayland', ags_wine_wayland_test)
+
+ags_remote_test = executable('ags_remote_test', 'test_ags_remote.cpp')
+test('ags_remote', ags_remote_test)

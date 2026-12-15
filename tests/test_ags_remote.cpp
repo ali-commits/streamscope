@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT
+#include "../src/ags_remote.hpp"
+
+#include <cassert>
+#include <string>
+#include <string_view>
+
+using namespace ags_remote;
+
+static bool refused( std::string_view text )
+{
+	const Parsed p = parse( text );
+	return !p.clear && p.reason && std::string_view( p.reason ) == "format";
+}
+
+int main()
+{
+	// Clear: unset, empty or blank.
+	assert( parse( "" ).clear );
+	assert( parse( "  \n" ).clear );
+	assert( !parse( "" ).reason );
+
+	// A full request, any order; game defaults to the mode's size.
+	{
+		const Parsed p = parse( "seq=7 pipewire=/run/user/1000/ags/pw-0 events=/run/user/1000/ags/ev mode=1920x1080@60" );
+		assert( !p.clear && !p.reason );
+		assert( p.request.seq == 7 );
+		assert( p.request.pipewire == "/run/user/1000/ags/pw-0" );
+		assert( p.request.events == "/run/user/1000/ags/ev" );
+		assert( p.request.width == 1920 && p.request.height == 1080 && p.request.refresh_mhz == 60000 );
+		assert( p.request.game_width == 1920 && p.request.game_height == 1080 );
+	}
+	{
+		const Parsed p = parse( "mode=1081x2401@120 game=721x1601 events=/e pipewire=/p seq=4294967295\n" );
+		assert( !p.reason );
+		assert( p.request.width == 1080 && p.request.height == 2400 && p.request.refresh_mhz == 120000 );
+		assert( p.request.game_width == 720 && p.request.game_height == 1600 );
+		assert( p.request.seq == 4294967295u );
+	}
+
+	// Refusals; seq and events still parse for the reply.
+	{
+		const Parsed p = parse( "seq=3 events=/e pipewire=/p mode=1920x1080@0" );
+		assert( p.reason && p.request.seq == 3 && p.request.events == "/e" );
+	}
+	assert( refused( "seq=1 events=/e pipewire=/p" ) );                          // no mode
+	assert( refused( "seq=1 events=/e mode=1920x1080@60" ) );                    // no pipewire
+	assert( refused( "seq=1 pipewire=/p mode=1920x1080@60" ) );                  // no events
+	assert( refused( "events=/e pipewire=/p mode=1920x1080@60" ) );              // no seq
+	assert( refused( "seq=1 seq=2 events=/e pipewire=/p mode=1920x1080@60" ) );  // twice
+	assert( refused( "seq=1 events=/e pipewire=/p mode=1920x1080@60 extra=1" ) ); // unknown key
+	assert( refused( "seq=1 events=/e pipewire=relative mode=1920x1080@60" ) );
+	assert( refused( "seq=1 events=/e pipewire=/p mode=1920x1080@241" ) );
+	assert( refused( "seq=1 events=/e pipewire=/p mode=8194x1080@60" ) );
+	assert( refused( "seq=1 events=/e pipewire=/p mode=1x1080@60" ) );
+	assert( refused( "seq=1 events=/e pipewire=/p mode=1920x1080" ) );
+	assert( refused( "seq=1 events=/e pipewire=/p mode=1920x1080@60 game=0x0" ) );
+	assert( refused( "seq=-1 events=/e pipewire=/p mode=1920x1080@60" ) );
+	assert( refused( "seq=1 events=/e pipewire=/p mode=+1920x1080@60" ) );
+	assert( refused( "seq=1 events pipewire=/p mode=1920x1080@60" ) );
+	assert( refused( "seq=1 events=/e pipewire=/" + std::string( 107, 'a' ) + " mode=1920x1080@60" ) );
+	assert( !parse( "seq=1 events=/e pipewire=/" + std::string( 106, 'a' ) + " mode=1920x1080@60" ).reason );
+
+	// Output ownership: no remote applies window sizes at once.
+	{
+		Output o;
+		assert( !o.Remote() );
+		assert( o.WindowSize( 1280, 720 ) );
+		assert( o.WindowRefresh( 144000 ) );
+		Mode m;
+		assert( !o.End( m ) );
+	}
+	// A remote takes the device mode, remembers the window's later configures and hands them back.
+	{
+		Output o;
+		const Mode window{ 2560, 1440, 144000, 0, 2560, 1440 };
+		const Request phone = parse( "seq=1 events=/e pipewire=/p mode=2400x1080@120" ).request;
+		const Mode applied = o.Begin( window, phone );
+		assert( ( applied == Mode{ 2400, 1080, 120000, 120000, 2400, 1080 } ) );
+		assert( o.Remote() );
+		assert( !o.WindowSize( 1920, 1080 ) );
+		assert( !o.WindowRefresh( 60000 ) );
+		// A second remote (another device) keeps the window's mode.
+		const Request tv = parse( "seq=2 events=/e pipewire=/p mode=3840x2160@60 game=1920x1080" ).request;
+		assert( ( o.Begin( applied, tv ) == Mode{ 3840, 2160, 60000, 60000, 1920, 1080 } ) );
+		Mode back;
+		assert( o.End( back ) );
+		assert( ( back == Mode{ 1920, 1080, 60000, 0, 2560, 1440 } ) );
+		assert( !o.Remote() );
+		assert( o.WindowSize( 800, 600 ) );
+	}
+	// The shared writers.
+	{
+		uint32_t w = 10, h = 20;
+		int hz = 60000;
+		assert( SetWindowSize( w, h, 30u, 40u ) && w == 30 && h == 40 );
+		assert( SetWindowRefresh( hz, 120000 ) && hz == 120000 );
+		{
+			std::lock_guard lock( g_OutputMutex );
+			g_Output.Begin( Mode{ w, h, hz, 0, 30, 40 }, parse( "seq=1 events=/e pipewire=/p mode=100x100@30" ).request );
+		}
+		assert( RemoteOwnsOutput() );
+		assert( !SetWindowSize( w, h, 50u, 60u ) && w == 30 && h == 40 );
+		assert( !SetWindowRefresh( hz, 90000 ) && hz == 120000 );
+		Mode back;
+		{
+			std::lock_guard lock( g_OutputMutex );
+			assert( g_Output.End( back ) );
+		}
+		assert( back.width == 50 && back.height == 60 && back.refresh_mhz == 90000 );
+	}
+	return 0;
+}
