@@ -228,6 +228,27 @@ void wlserver_xdg_commit( ResListEntry_t entry )
 	nudge_steamcompmgr();
 }
 
+// The native window a subsurface belongs to, through any depth of subsurfaces.
+static wlserver_xdg_surface_info *wlserver_subsurface_owner( struct wlr_surface *pSurface )
+{
+	if ( !wlr_subsurface_try_from_wlr_surface( pSurface ) )
+		return nullptr;
+	wlserver_wl_surface_info *pRoot = get_wl_surface_info( wlr_surface_get_root_surface( pSurface ) );
+	if ( !pRoot || !pRoot->xdg_surface || !pRoot->xdg_surface->xdg_surface )
+		return nullptr;
+	return pRoot->xdg_surface;
+}
+
+static void wlserver_forget_content_surface( struct wlr_surface *pSurface )
+{
+	std::unique_lock lock( g_wlserver_xdg_shell_windows_lock );
+	for ( const auto &pWindow : wlserver.xdg_wins )
+	{
+		struct wlr_surface *pExpected = pSurface;
+		pWindow->xdg().surface.override_surface.compare_exchange_strong( pExpected, nullptr );
+	}
+}
+
 void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	wlr_surface->current.committed = 0;
 
@@ -255,6 +276,12 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	VulkanWlrTexture_t *tex = (VulkanWlrTexture_t *) wlr_surface_get_texture( wlr_surface );
 	if ( tex == NULL )
 	{
+		// A content subsurface without a buffer hands the window back to its toplevel.
+		if ( auto *pOwner = wlserver_subsurface_owner( wlr_surface ) )
+		{
+			struct wlr_surface *pExpected = wlr_surface;
+			pOwner->override_surface.compare_exchange_strong( pExpected, nullptr );
+		}
 		return;
 	}
 
@@ -272,6 +299,31 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	else if (wlserver_xdg_surface_info)
 	{
 		wlserver_xdg_commit( std::move( entry ) );
+	}
+	else if ( auto *pOwner = wlserver_subsurface_owner( wlr_surface ) )
+	{
+		// AGS: Wine draws a game's GL or Vulkan frames into a subsurface of its toplevel.
+		// The largest one is the window's content; the others are not painted, so their
+		// buffers go straight back instead of piling up until the surface dies.
+		struct wlr_surface *pContent = pOwner->override_surface;
+		if ( pContent != wlr_surface && ags_wine_wayland::takes_content( wlr_surface->current.width, wlr_surface->current.height,
+				pContent != nullptr, pContent ? pContent->current.width : 0, pContent ? pContent->current.height : 0 ) )
+		{
+			wl_log.infof( "Content surface of window %u: %dx%d subsurface, buffer %dx%d", pOwner->win ? pOwner->win->xdg().id : 0,
+				wlr_surface->current.width, wlr_surface->current.height, wlr_surface->current.buffer_width, wlr_surface->current.buffer_height );
+			pOwner->override_surface = pContent = wlr_surface;
+		}
+
+		if ( pContent == wlr_surface )
+		{
+			wlserver_xdg_commit( std::move( entry ) );
+		}
+		else
+		{
+			wlserver_present_timing_discard( entry.present_timing );
+			wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
+			wlr_buffer_unlock( entry.buf );
+		}
 	}
 	else
 	{
@@ -641,6 +693,7 @@ static void wlserver_xdg_surface_info_finish( struct wlserver_xdg_surface_info *
 
 	info->xdg_surface = nullptr;
 	info->main_surface = nullptr;
+	info->override_surface = nullptr;
 	info->layer_surface = nullptr;
 	info->mapped = false;
 
@@ -669,6 +722,10 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 	{
 		wlserver_xdg_surface_info_finish( surf->xdg_surface );
 		surf->xdg_surface = nullptr;
+	}
+	else if ( !surf->x11_surface )
+	{
+		wlserver_forget_content_surface( surf->wlr );
 	}
 
 	if ( surf->wlr == wlserver.mouse_focus_surface )
@@ -2087,6 +2144,8 @@ static void xdg_surface_unmap(struct wl_listener *listener, void *data) {
 		wl_container_of(listener, info, unmap);
 
 	info->mapped = false;
+	// A remapped window picks its content again from its next commits.
+	info->override_surface = nullptr;
 	wlserver.xdg_dirty = true;
 }
 

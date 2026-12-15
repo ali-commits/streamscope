@@ -46,9 +46,13 @@ struct wlserver_x11_surface_info
 struct wlserver_xdg_surface_info
 {
 	std::atomic<struct wlr_surface *> main_surface;
+	// AGS: the subsurface a native client (Wine) draws the window's content into.
+	std::atomic<struct wlr_surface *> override_surface = { nullptr };
 
-	struct wlr_surface *current_surface()
+	struct wlr_surface *current_surface() const
 	{
+		if ( struct wlr_surface *pOverride = override_surface )
+			return pOverride;
 		return main_surface;
 	}
 
@@ -249,6 +253,8 @@ struct steamcompmgr_win_t {
 	{
 		if (type == steamcompmgr_win_type_t::XWAYLAND)
 			return xwayland().surface.current_surface();
+		else if (type == steamcompmgr_win_type_t::XDG)
+			return xdg().surface.current_surface();
 
 		return main_surface();
 	}
@@ -257,6 +263,8 @@ struct steamcompmgr_win_t {
 	{
 		if (type == steamcompmgr_win_type_t::XWAYLAND)
 			return xwayland().surface.override_surface;
+		else if (type == steamcompmgr_win_type_t::XDG)
+			return xdg().surface.override_surface;
 		else
 			return nullptr;
 	}

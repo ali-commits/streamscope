@@ -118,6 +118,7 @@ static const int g_nBaseCursorScale = 36;
 #include "ags_cursor.hpp"
 #include "ags_identity.hpp"
 #include "ags_follow_window.hpp"
+#include "ags_wine_wayland.hpp"
 #if HAVE_PIPEWIRE
 #include "pipewire.hpp"
 #endif
@@ -8824,6 +8825,10 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 	bool for_current_surface = !w->override_surface() || w->current_surface() == reslistentry.surf;
 
+	// A native client's toplevel shows only while it has no content subsurface.
+	if ( w->type == steamcompmgr_win_type_t::XDG )
+		bOnlyCurrentSurface |= ags_wine_wayland::drop_toplevel_commit( w->override_surface() != nullptr, for_current_surface );
+
 	// The WSI layer can show a Wine offscreen child's frames on the game's toplevel. Wine still
 	// commits its own (black) picture to that toplevel at the window's size, which cannot be
 	// merged over a frame of another size and would alternate with the game's frames.
@@ -9110,7 +9115,7 @@ void check_new_xdg_res()
 		steamcompmgr_win_t *w = nullptr;
 		for ( const auto &xdg_win : g_steamcompmgr_xdg_wins )
 		{
-			if ( xdg_win->xdg().surface.main_surface == entry.surf )
+			if ( xdg_win->xdg().surface.main_surface == entry.surf || xdg_win->xdg().surface.override_surface == entry.surf )
 			{
 				w = xdg_win.get();
 				break;
