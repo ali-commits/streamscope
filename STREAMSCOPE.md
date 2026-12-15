@@ -130,21 +130,27 @@ waits for the GPU and signals the acquire point itself from then on (logged once
 Wine's Wayland driver (Proton-Wineland, GE-Proton, proton-cachyos with
 `PROTON_ENABLE_WAYLAND=1`) needs `wl_subcompositor` and `wp_viewporter`, and draws a game's
 GL or Vulkan frames into a subsurface of its `xdg_toplevel`. Streamscope offers both globals.
-Xwayland never sees `wp_viewporter`, which would turn on its resolution-change emulation, so
+Xwayland sees neither (`wp_viewporter` would turn on its resolution-change emulation), so
 X11 games are unchanged. A Wayland client still only reaches Streamscope when the game's
 environment has `WAYLAND_DISPLAY` set to Streamscope's socket (`--expose-wayland`, or
 `GAMESCOPE_WAYLAND_DISPLAY` copied into the game's environment).
 
-- The largest subsurface a toplevel has committed is its content (logged as `Content surface
-  of window`). Its frames are the window's frames: paced, scaled, scanned out and captured
+- A toplevel's content is the subsurface with a gamescope swapchain (the game's Vulkan frames),
+  else the largest one it has committed while mapped (logged as `Content surface of window`).
+  A surface is content of one window only; it stops being content when Wine detaches it
+  (destroys its `wl_subsurface`). Its frames are the window's frames: paced, scaled, scanned out and captured
   like an X11 game's. Frame callbacks reach it. The toplevel's own frames show only while it
   has no content subsurface. Other subsurfaces are not painted; their buffers go straight back.
 - A toplevel that asks for fullscreen or maximized is configured at the size of the `wl_output`
   it sees (server 0's, the nested size), again when that size changes, and again after a re-map.
-- The window's size is its surface size; the cursor maps the pointer onto the painted buffer.
+- The window's size is its surface size. The cursor and touch input map between the painted
+  content buffer and the toplevel through the content's position and surface size, so a
+  viewport-scaled buffer (Wine's mode-change emulation) and an offset client area line up.
+- A Wayland client's fullscreen request counts as fullscreen for Follow the game.
 - The cursor a client sets with `wl_pointer.set_cursor` is shown while it has pointer focus.
-- `N commits wait for a window` (every 64) means commits from a surface that belongs to no
-  window pile up.
+- A native surface that belongs to no window (a cursor, a detached client surface) has its
+  buffers released at once and gets no frame callbacks, like a hidden surface elsewhere.
+  `N commits wait for a window` (every 64) means Xwayland commits pile up.
 
 Not done: painting more than one surface per window (launchers with a GDI picture beside a
 GL child, video overlays), the viewport source box (the content buffer is scaled by

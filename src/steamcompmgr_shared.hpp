@@ -69,6 +69,12 @@ struct wlserver_xdg_surface_info
 	std::atomic<int32_t> nSurfaceHeight = { 0 };
 	std::atomic<int32_t> nBufferWidth = { 0 };
 	std::atomic<int32_t> nBufferHeight = { 0 };
+	// Where the painted content sits in the toplevel, in surface coordinates, and its surface size.
+	std::atomic<int32_t> nContentX = { 0 };
+	std::atomic<int32_t> nContentY = { 0 };
+	std::atomic<int32_t> nContentWidth = { 0 };
+	std::atomic<int32_t> nContentHeight = { 0 };
+	std::atomic<bool> bFullscreen = { false };
 
 	struct wl_list link;
 
@@ -80,6 +86,10 @@ struct wlserver_xdg_surface_info
 	struct wl_listener request_maximize;
 	struct wl_listener request_fullscreen;
 	struct wl_listener toplevel_destroy;
+
+	// The content subsurface's role going away (Wine detaching its client surface) ends the content.
+	bool bContentListener = false;
+	struct wl_listener content_destroy;
 };
 
 

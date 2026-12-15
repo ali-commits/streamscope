@@ -1959,7 +1959,8 @@ window_wants_no_focus_when_mouse_hidden( steamcompmgr_win_t *w )
 static bool
 window_is_fullscreen( steamcompmgr_win_t *w )
 {
-	return w && ( window_is_steam( w ) || w->isFullscreen );
+	return w && ( window_is_steam( w ) || w->isFullscreen ||
+		( w->type == steamcompmgr_win_type_t::XDG && w->xdg().surface.bFullscreen ) );
 }
 
 // AGS_STREAMSCOPE_FOLLOW_WINDOW: the host window is the focused window's own size, shown 1:1.
@@ -2425,6 +2426,12 @@ void MouseCursor::GetDesiredSize( int& nWidth, int &nHeight )
 	nHeight = nSize;
 }
 
+static ags_wine_wayland::ContentRect xdg_content_rect( steamcompmgr_win_t *w )
+{
+	const wlserver_xdg_surface_info &info = w->xdg().surface;
+	return { info.nContentX, info.nContentY, info.nContentWidth, info.nContentHeight, info.nBufferWidth, info.nBufferHeight };
+}
+
 bool MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, struct FrameInfo_t *frameInfo,
 	float *pExportX, float *pExportY, float *pExportScale)
 {
@@ -2442,17 +2449,17 @@ bool MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 	int32_t sourceWidth = window->GetGeometry().nWidth;
 	int32_t sourceHeight = window->GetGeometry().nHeight;
 
-	// Compositing scales a native window by its buffer size (ported from upstream e84fdf0).
-	if ( window->type == steamcompmgr_win_type_t::XDG && sourceWidth > 0 && sourceHeight > 0 )
+	// Compositing shows a native window's content buffer alone, scaled to fill; the cursor is in
+	// toplevel coordinates (ported from upstream e84fdf0, plus the content's place in the toplevel).
+	if ( window->type == steamcompmgr_win_type_t::XDG )
 	{
-		const int32_t nBufferWidth = window->xdg().surface.nBufferWidth;
-		const int32_t nBufferHeight = window->xdg().surface.nBufferHeight;
-		if ( nBufferWidth > 0 && nBufferHeight > 0 )
+		const ags_wine_wayland::ContentRect content = xdg_content_rect( window );
+		if ( content.valid() )
 		{
-			winX = winX * nBufferWidth / sourceWidth;
-			winY = winY * nBufferHeight / sourceHeight;
-			sourceWidth = nBufferWidth;
-			sourceHeight = nBufferHeight;
+			winX = ags_wine_wayland::toplevel_to_buffer( winX, content.nX, content.nSurfaceWidth, content.nBufferWidth );
+			winY = ags_wine_wayland::toplevel_to_buffer( winY, content.nY, content.nSurfaceHeight, content.nBufferHeight );
+			sourceWidth = content.nBufferWidth;
+			sourceHeight = content.nBufferHeight;
 		}
 	}
 
@@ -2934,10 +2941,17 @@ static void update_touch_scaling( const struct FrameInfo_t *frameInfo )
 	if ( !frameInfo->layers.count() )
 		return;
 
-	focusedWindowScaleX = frameInfo->focusedWindowScale.x;
-	focusedWindowScaleY = frameInfo->focusedWindowScale.y;
-	focusedWindowOffsetX = frameInfo->focusedWindowOffset.x;
-	focusedWindowOffsetY = frameInfo->focusedWindowOffset.y;
+	ags_wine_wayland::PointerMapping mapping{ frameInfo->focusedWindowScale.x, frameInfo->focusedWindowScale.y,
+		frameInfo->focusedWindowOffset.x, frameInfo->focusedWindowOffset.y };
+	// The mapping reaches the painted buffer; a native window's pointer space is its toplevel.
+	global_focus_t *pFocus = GetCurrentMouseFocus();
+	if ( pFocus && pFocus->focusWindow && pFocus->focusWindow->type == steamcompmgr_win_type_t::XDG )
+		mapping = ags_wine_wayland::buffer_to_toplevel( mapping, xdg_content_rect( pFocus->focusWindow ) );
+
+	focusedWindowScaleX = mapping.flScaleX;
+	focusedWindowScaleY = mapping.flScaleY;
+	focusedWindowOffsetX = mapping.flOffsetX;
+	focusedWindowOffsetY = mapping.flOffsetY;
 }
 
 // Paint the ancestors nearest the pick that fit the layer budget, the override included.
@@ -7111,8 +7125,7 @@ static constexpr uint64_t k_ulVRRScheduleFudge = 200'000; // 0.2ms
 static void
 steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 {
-	wlr_surface *current_surface = w->current_surface();
-	if ( current_surface && w->unlockedForFrameCallback && w->receivedDoneCommit )
+	if ( w->current_surface() && w->unlockedForFrameCallback && w->receivedDoneCommit )
 	{
 		// TODO: Look into making this _RAW
 		// wlroots, seems to just use normal MONOTONIC
@@ -7120,7 +7133,6 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 		struct timespec now;
 		clock_gettime(CLOCK_MONOTONIC, &now);
 
-		wlr_surface *main_surface = w->main_surface();
 		w->unlockedForFrameCallback = false;
 		w->receivedDoneCommit = false;
 
@@ -7133,6 +7145,10 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 		// Acknowledge commit once.
 		wlserver_lock();
 
+		// Read under the lock: the wlserver thread destroys surfaces (Wine recreates its client
+		// subsurface with each swapchain) and clears these pointers while holding it.
+		wlr_surface *main_surface = w->main_surface();
+		wlr_surface *current_surface = w->current_surface();
 		if ( main_surface != nullptr )
 		{
 			wlserver_send_frame_done(main_surface, &now);
@@ -9162,6 +9178,17 @@ void check_new_xdg_res()
 				w = xdg_win.get();
 				break;
 			}
+		}
+		if ( !w )
+		{
+			// Expected after a native window closes or changes its content surface.
+			wlserver_lock();
+			wlserver_present_timing_discard( entry.present_timing );
+			wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
+			wlr_buffer_unlock( entry.buf );
+			wlserver_unlock();
+			xwm_log.debugf( "xdg commit for a surface without a window" );
+			continue;
 		}
 		update_wayland_res( g_steamcompmgr_xdg_done_commits, w, entry );
 	}

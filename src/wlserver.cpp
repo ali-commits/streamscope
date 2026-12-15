@@ -239,14 +239,62 @@ static wlserver_xdg_surface_info *wlserver_subsurface_owner( struct wlr_surface 
 	return pRoot->xdg_surface;
 }
 
+static bool wlserver_is_xwayland_client( const struct wl_client *pClient )
+{
+	for ( const auto &pServer : wlserver.wlr.xwayland_servers )
+	{
+		if ( pServer && pServer->get_client() == pClient )
+			return true;
+	}
+	return false;
+}
+
+static void xdg_content_remove_listener( wlserver_xdg_surface_info *info )
+{
+	if ( !info->bContentListener )
+		return;
+	wl_list_remove( &info->content_destroy.link );
+	info->bContentListener = false;
+}
+
+// Wine detaches its client surface (a hidden window, or one moved to another toplevel) by
+// destroying the wl_subsurface and keeping the wl_surface; the window then has no content.
+static void xdg_content_destroyed( struct wl_listener *listener, void *data )
+{
+	wlserver_xdg_surface_info *info = wl_container_of( listener, info, content_destroy );
+	xdg_content_remove_listener( info );
+	info->override_surface = nullptr;
+}
+
+// Only the wlserver thread changes the content, so the listener always follows override_surface.
+static void xdg_set_content( wlserver_xdg_surface_info *info, struct wlr_surface *pSurface )
+{
+	xdg_content_remove_listener( info );
+	info->override_surface = pSurface;
+	if ( struct wlr_subsurface *pSubsurface = pSurface ? wlr_subsurface_try_from_wlr_surface( pSurface ) : nullptr )
+	{
+		info->content_destroy.notify = xdg_content_destroyed;
+		wl_signal_add( &pSubsurface->events.destroy, &info->content_destroy );
+		info->bContentListener = true;
+	}
+}
+
 static void wlserver_forget_content_surface( struct wlr_surface *pSurface )
 {
 	std::unique_lock lock( g_wlserver_xdg_shell_windows_lock );
 	for ( const auto &pWindow : wlserver.xdg_wins )
 	{
-		struct wlr_surface *pExpected = pSurface;
-		pWindow->xdg().surface.override_surface.compare_exchange_strong( pExpected, nullptr );
+		wlserver_xdg_surface_info &info = pWindow->xdg().surface;
+		if ( info.override_surface == pSurface )
+			xdg_set_content( &info, nullptr );
 	}
+}
+
+static void wlserver_release_commit( ResListEntry_t &entry )
+{
+	wlserver_present_timing_discard( entry.present_timing );
+	wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
+	wlr_buffer_unlock( entry.buf );
 }
 
 static void xdg_toplevel_apply_state( struct wlr_xdg_toplevel *toplevel );
@@ -269,12 +317,18 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 			{
 				wlserver_xdg_surface_info->nBufferWidth = wlr_surface->current.buffer_width;
 				wlserver_xdg_surface_info->nBufferHeight = wlr_surface->current.buffer_height;
+				wlserver_xdg_surface_info->nContentX = 0;
+				wlserver_xdg_surface_info->nContentY = 0;
+				wlserver_xdg_surface_info->nContentWidth = wlr_surface->current.width;
+				wlserver_xdg_surface_info->nContentHeight = wlr_surface->current.height;
 			}
 		}
 
 		if ( wlserver_xdg_surface_info->xdg_surface && wlserver_xdg_surface_info->xdg_surface->initial_commit )
 		{
-			// The reset on unmap also dropped the toplevel's fullscreen or maximized state.
+			// Configure with what the client asked for since it created or unmapped the toplevel:
+			// the unmap reset cleared the earlier state, so a remapped window that wants
+			// fullscreen asks again before this commit.
 			if ( struct wlr_xdg_toplevel *toplevel = wlr_xdg_toplevel_try_from_wlr_surface( wlr_surface ) )
 				xdg_toplevel_apply_state( toplevel );
 			wlr_xdg_surface_schedule_configure( wlserver_xdg_surface_info->xdg_surface );
@@ -292,11 +346,9 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	if ( tex == NULL )
 	{
 		// A content subsurface without a buffer hands the window back to its toplevel.
-		if ( auto *pOwner = wlserver_subsurface_owner( wlr_surface ) )
-		{
-			struct wlr_surface *pExpected = wlr_surface;
-			pOwner->override_surface.compare_exchange_strong( pExpected, nullptr );
-		}
+		auto *pOwner = wlserver_subsurface_owner( wlr_surface );
+		if ( pOwner && pOwner->override_surface == wlr_surface )
+			xdg_set_content( pOwner, nullptr );
 		return;
 	}
 
@@ -317,30 +369,54 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	}
 	else if ( auto *pOwner = wlserver_subsurface_owner( wlr_surface ) )
 	{
-		// AGS: Wine draws a game's GL or Vulkan frames into a subsurface of its toplevel.
-		// The largest one is the window's content; the others are not painted, so their
-		// buffers go straight back instead of piling up until the surface dies.
+		// AGS: Wine draws a game's GL or Vulkan frames into a subsurface of its toplevel. One of
+		// them is the window's content; the others are not painted, so their buffers go straight
+		// back instead of piling up until the surface dies.
+		auto candidate = []( struct wlr_surface *pSurface ) -> ags_wine_wayland::Candidate
+		{
+			wlserver_wl_surface_info *pInfo = get_wl_surface_info( pSurface );
+			return { pSurface->current.width, pSurface->current.height, pInfo && pInfo->oCurrentPresentMode.has_value() };
+		};
 		struct wlr_surface *pContent = pOwner->override_surface;
-		if ( pContent != wlr_surface && ags_wine_wayland::takes_content( wlr_surface->current.width, wlr_surface->current.height,
-				pContent != nullptr, pContent ? pContent->current.width : 0, pContent ? pContent->current.height : 0 ) )
+		// An unmapped toplevel shows nothing, so its subsurfaces cannot take the content back.
+		if ( pContent != wlr_surface && wlr_surface_get_root_surface( wlr_surface )->mapped &&
+			ags_wine_wayland::takes_content( candidate( wlr_surface ), pContent != nullptr, pContent ? candidate( pContent ) : ags_wine_wayland::Candidate{} ) )
 		{
 			wl_log.infof( "Content surface of window %u: %dx%d subsurface, buffer %dx%d", pOwner->win ? pOwner->win->xdg().id : 0,
 				wlr_surface->current.width, wlr_surface->current.height, wlr_surface->current.buffer_width, wlr_surface->current.buffer_height );
-			pOwner->override_surface = pContent = wlr_surface;
+			// Wine can move a client surface to another toplevel; only the new one shows it.
+			wlserver_forget_content_surface( wlr_surface );
+			xdg_set_content( pOwner, wlr_surface );
+			pContent = wlr_surface;
 		}
 
 		if ( pContent == wlr_surface )
 		{
+			int32_t nX = 0, nY = 0;
+			for ( struct wlr_subsurface *pSub = wlr_subsurface_try_from_wlr_surface( wlr_surface ); pSub; pSub = wlr_subsurface_try_from_wlr_surface( pSub->parent ) )
+			{
+				nX += pSub->current.x;
+				nY += pSub->current.y;
+			}
 			pOwner->nBufferWidth = wlr_surface->current.buffer_width;
 			pOwner->nBufferHeight = wlr_surface->current.buffer_height;
+			pOwner->nContentX = nX;
+			pOwner->nContentY = nY;
+			pOwner->nContentWidth = wlr_surface->current.width;
+			pOwner->nContentHeight = wlr_surface->current.height;
 			wlserver_xdg_commit( std::move( entry ) );
 		}
 		else
 		{
-			wlserver_present_timing_discard( entry.present_timing );
-			wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
-			wlr_buffer_unlock( entry.buf );
+			wlserver_release_commit( entry );
 		}
+	}
+	else if ( !wlserver_is_xwayland_client( wl_resource_get_client( wlr_surface->resource ) ) )
+	{
+		// A native surface that is no window's: a cursor, a detached Wine client surface, or a
+		// layer surface's subsurface. The protocol forbids a buffer before a window role, so
+		// nothing would ever take these; only Xwayland surfaces wait for their X11 window.
+		wlserver_release_commit( entry );
 	}
 	else
 	{
@@ -724,7 +800,7 @@ static void wlserver_xdg_surface_info_finish( struct wlserver_xdg_surface_info *
 
 	info->xdg_surface = nullptr;
 	info->main_surface = nullptr;
-	info->override_surface = nullptr;
+	xdg_set_content( info, nullptr );
 	info->layer_surface = nullptr;
 	info->mapped = false;
 
@@ -1935,10 +2011,7 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
 	if ( cv_drm_debug_disable_explicit_sync && iface->name == "wp_linux_drm_syncobj_manager_v1"sv )
 		return false;
 
-	bool bXwaylandClient = false;
-	for ( const auto &pServer : wlserver.wlr.xwayland_servers )
-		bXwaylandClient |= pServer && pServer->get_client() == client;
-	if ( !ags_wine_wayland::expose_global( iface->name, bXwaylandClient ) )
+	if ( !ags_wine_wayland::expose_global( iface->name, wlserver_is_xwayland_client( client ) ) )
 		return false;
 
 	if (strcmp(iface->name, wl_output_interface.name) != 0)
@@ -2177,7 +2250,7 @@ static void xdg_surface_unmap(struct wl_listener *listener, void *data) {
 
 	info->mapped = false;
 	// A remapped window picks its content again from its next commits.
-	info->override_surface = nullptr;
+	xdg_set_content( info, nullptr );
 	wlserver.xdg_dirty = true;
 }
 
@@ -2208,6 +2281,8 @@ static void xdg_toplevel_apply_state( struct wlr_xdg_toplevel *toplevel )
 {
 	const bool bMaximized = toplevel->requested.maximized;
 	const bool bFullscreen = toplevel->requested.fullscreen;
+	if ( wlserver_wl_surface_info *pInfo = get_wl_surface_info( toplevel->base->surface ); pInfo && pInfo->xdg_surface )
+		pInfo->xdg_surface->bFullscreen = bFullscreen;
 	// The size of the wl_output native clients see (filter_global), the nested size until it exists.
 	gamescope_xwayland_server_t *pServer = wlserver_get_xwayland_server( 0 );
 	struct wlr_output *pOutput = pServer ? pServer->get_output() : nullptr;
@@ -2471,11 +2546,8 @@ static void wlserver_handle_request_set_cursor( struct wl_listener *pListener, v
 		return;
 
 	struct wl_client *pClient = pEvent->seat_client->client;
-	for ( auto &pServer : wlserver.wlr.xwayland_servers )
-	{
-		if ( pServer && pServer->get_client() == pClient )
-			return;
-	}
+	if ( wlserver_is_xwayland_client( pClient ) )
+		return;
 
 	if ( s_ClientCursor.pClient != pClient )
 	{
