@@ -222,11 +222,12 @@ then back in its window; it is never left hidden without a working capture node.
 the value it handled (same `seq`), but X has no compare-and-delete: after `refused` or `lost`, wait
 for the property to disappear before setting a new `seq`.
 
-While set, a ready game frame that a vblank pass latches (every FIFO frame) is captured at the end
-of that pass, after the game's frame callbacks and presentation feedback went out. Captured inside
-the pass, the capture's wait came out of the game's next frame: Rayman Legends Retold (4K, Wine
-Wayland, DXVK) fell to about 30 fps on the remote while it ran at 60 in the window. Without
-`AGS_REMOTE` the capture order is unchanged.
+While set, a ready game frame that a vblank pass latches (every FIFO frame) is captured later in
+that pass, after the game's frame callbacks and presentation feedback went out and before the pass
+paints. Rayman Legends Retold (4K, Wine Wayland, DXVK) fell to about 30 fps on the remote while it
+ran at 60 in the window; the likely cause, not yet measured, is that a capture inside the latch
+delayed those events, so its wait came out of the game's next frame. Without `AGS_REMOTE` the
+capture order is unchanged.
 
 Taking over stops the old node and makes the new one on the compositor thread, which composites
 nothing meanwhile (at most about 4 s; the `AGS_REMOTE seq` log line gives the time taken).

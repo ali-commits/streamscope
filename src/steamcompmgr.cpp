@@ -11571,6 +11571,14 @@ steamcompmgr_main(int argc, char **argv)
 			wlserver_unlock();
 		}
 
+#if HAVE_PIPEWIRE
+		// AGS_REMOTE: the frame callbacks and presented events are out; capture before this pass paints.
+		s_bAgsRemoteVBlankPass = false;
+		const bool bAgsRemoteCaptured = std::exchange( s_bAgsRemoteReadyPending, false ) && pipewire_is_streaming();
+		if ( bAgsRemoteCaptured )
+			paint_pipewire( true );
+#endif
+
 		//
 
 		{
@@ -11908,11 +11916,8 @@ steamcompmgr_main(int argc, char **argv)
 		}
 
 #if HAVE_PIPEWIRE
-		s_bAgsRemoteVBlankPass = false;
-		if ( std::exchange( s_bAgsRemoteReadyPending, false ) && pipewire_is_streaming() )
-			paint_pipewire( true );
 		// Drive on vblank, not the timer: under VRR the timer starves (page flips re-arm it).
-		else if ( vblank && pipewire_is_streaming() )
+		if ( !bAgsRemoteCaptured && vblank && pipewire_is_streaming() )
 			paint_pipewire();
 		// Lost: the graph ended, or the host closed the events socket (it exited or dropped the remote).
 		if ( s_bAgsRemote && ( pipewire_lost() || ags_ready::remote_hung_up() ) )
