@@ -409,13 +409,11 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 			pOwner->nContentHeight = wlr_surface->current.height;
 			wlserver_xdg_commit( std::move( entry ) );
 		}
-		else if ( wlr_surface_get_root_surface( wlr_surface )->mapped )
-		{
-			wlserver_xdg_commit( std::move( entry ) );
-		}
 		else
 		{
-			wlserver_release_commit( entry );
+			// Kept even before the toplevel maps: wlroots applies a synchronized subsurface's
+			// state before the parent's commit maps it, and a static child may never commit again.
+			wlserver_xdg_commit( std::move( entry ) );
 		}
 	}
 	else if ( !wlserver_is_xwayland_client( wl_resource_get_client( wlr_surface->resource ) ) )

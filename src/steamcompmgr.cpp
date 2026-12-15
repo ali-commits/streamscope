@@ -2960,6 +2960,9 @@ static bool xdg_collect_tree( steamcompmgr_win_t *w, const gamescope::Rc<commit_
 	}
 	tree.surfaces.resize( nKept );
 	tree.rects.resize( nKept );
+	// The game is an opaque base plane, as on X11: Wine's GL often picks an alpha config and no opaque region.
+	if ( tree.nContent != SIZE_MAX )
+		tree.rects[ tree.nContent ].bOpaque = true;
 
 	tree.visible = ags_wine_wayland::visible_surfaces( tree.rects );
 	const bool bTree = !ags_wine_wayland::content_only( tree.rects, tree.visible, tree.nContent, { 0, 0, nToplevelWidth, nToplevelHeight } );
@@ -3025,6 +3028,7 @@ static gamescope::Rc<CVulkanTexture> xdg_tree_surface_texture( XdgTreeSurface_t 
 	pCmdBuffer->copyImageRegions( pBuffer, pImage->pTexture, std::span<const VkImageCopy>( &region, 1 ) );
 	if ( surface.pReleasePoint )
 		pCmdBuffer->AddReleasePoint( std::move( surface.pReleasePoint ) );
+	// shortcut: waits on the CPU for the client fence and the copy; hand the copy's timeline point to the layer if a client's late fence stalls painting.
 	vulkan_wait( g_device.submit( std::move( pCmdBuffer ) ), true );
 
 	pCommit->vulkanTex = pImage->pTexture;
@@ -3084,6 +3088,8 @@ static FrameInfo_t::Layer_t *paint_xdg_tree( steamcompmgr_win_t *w, const gamesc
 		if ( !pLayer )
 			break;
 		*pLayer = windowLayer;
+		// Only the bottom layer may paint black around itself; above it that would hide the rest.
+		pLayer->blackBorder = windowLayer.blackBorder && !pFirst;
 		pLayer->tex = pTexture;
 		if ( i == tree.nContent )
 		{
@@ -9457,7 +9463,9 @@ static void update_xdg_tree_surface( steamcompmgr_win_t *w, ResListEntry_t &entr
 	surface.pReleasePoint = std::move( entry.pReleasePoint );
 	surface.bImported = false;
 
-	w->receivedDoneCommit = true;
+	// A hidden surface's commit must not release the content's frame callback early.
+	if ( w->xdg().bPaintTree || w->current_surface() == w->main_surface() )
+		w->receivedDoneCommit = true;
 	// A fullscreen game's hidden surfaces do not cost it a repaint.
 	if ( bNew || w->xdg().bPaintTree )
 		hasRepaint = true;

@@ -134,8 +134,9 @@ Xwayland sees neither (`wp_viewporter` would turn on its resolution-change emula
 X11 games are unchanged. A Wayland client only reaches Streamscope when the game's
 environment has `WAYLAND_DISPLAY` set to Streamscope's socket: `--expose-wayland` (which also
 sets `XDG_SESSION_TYPE=wayland`), `AGS_STREAMSCOPE_WAYLAND_GAMES=1` (sets only
-`WAYLAND_DISPLAY` for the game Streamscope launches; `XDG_SESSION_TYPE` stays `x11` and
-nothing else changes; any other value is ignored), or `GAMESCOPE_WAYLAND_DISPLAY` copied into
+`WAYLAND_DISPLAY`, in Streamscope's own environment, so every process it starts inherits it and
+GTK or SDL3 children pick Wayland; set it only for Wine-Wayland launches; `XDG_SESSION_TYPE`
+stays `x11` and nothing else changes; any other value is ignored), or `GAMESCOPE_WAYLAND_DISPLAY` copied into
 the game's environment.
 
 - A toplevel's content is the subsurface with a gamescope swapchain (the game's Vulkan frames),
