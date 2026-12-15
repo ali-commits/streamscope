@@ -166,6 +166,7 @@ struct steamcompmgr_win_t {
 	uint32_t hwndStyleEx = 0;
 
 	bool bHasHadNonSRGBColorSpace = false;
+	bool bAgsWsiRedirect = false; // ags_offscreen::k_redirectProp
 
 	bool placed = false;
 	bool ignoreOverrideRedirect = false;

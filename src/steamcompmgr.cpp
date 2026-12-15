@@ -31,6 +31,7 @@
 
 #include "ags_ready.hpp"
 #include "ags_output_mode.hpp"
+#include "ags_offscreen_redirect.hpp"
 #include "backend.h"
 #include "gamescope_shared.h"
 #include "xwayland_ctx.hpp"
@@ -6095,6 +6096,7 @@ map_win(xwayland_ctx_t* ctx, Window id, unsigned long sequence)
 	w->isSteamStreamingClient = get_prop(ctx, w->xwayland().id, ctx->atoms.steamStreamingClientAtom, 0);
 	w->isSteamStreamingClientVideo = get_prop(ctx, w->xwayland().id, ctx->atoms.steamStreamingClientVideoAtom, 0);
 	w->steamAppID = get_prop(ctx, w->xwayland().id, ctx->atoms.gameAtom, 0);
+	w->bAgsWsiRedirect = get_prop(ctx, w->xwayland().id, ctx->atoms.agsWsiRedirectAtom, 0);
 
 	if ( steamMode == true )
 	{
@@ -7342,6 +7344,11 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 				w->appID = 0;
 			MakeFocusDirty();
 		}
+	}
+	if (ev->atom == ctx->atoms.agsWsiRedirectAtom)
+	{
+		if (steamcompmgr_win_t *w = find_win(ctx, ev->window))
+			w->bAgsWsiRedirect = get_prop(ctx, w->xwayland().id, ctx->atoms.agsWsiRedirectAtom, 0);
 	}
 	if (ev->atom == ctx->atoms.externalOverlayAtom)
 	{
@@ -8820,7 +8827,9 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 	// If we have an override surface, make sure this commit is for the current surface
 	// or if the commit is probably bogus.
-	bool bOnlyCurrentSurface = w->bHasHadNonSRGBColorSpace || bPossiblyBogus || !bHasDamage || cv_surface_update_force_only_current_surface;
+	// AGS: on a toplevel the WSI layer shows a Wine offscreen window on, Wine's own commits are its
+	// blit of that now-empty window: black over the game's SDR frames.
+	bool bOnlyCurrentSurface = ags_offscreen::only_wsi_frames( w->bHasHadNonSRGBColorSpace, w->bAgsWsiRedirect ) || bPossiblyBogus || !bHasDamage || cv_surface_update_force_only_current_surface;
 
 	bool for_current_surface = !w->override_surface() || w->current_surface() == reslistentry.surf;
 
@@ -9444,6 +9453,7 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
 	ctx->atoms.gameAtom = XInternAtom(ctx->dpy, GAME_PROP, false);
 	ctx->atoms.overlayAtom = XInternAtom(ctx->dpy, OVERLAY_PROP, false);
 	ctx->atoms.externalOverlayAtom = XInternAtom(ctx->dpy, EXTERNAL_OVERLAY_PROP, false);
+	ctx->atoms.agsWsiRedirectAtom = XInternAtom(ctx->dpy, ags_offscreen::k_redirectProp, false);
 	ctx->atoms.mangoappMsgTypeAtom = XInternAtom(ctx->dpy, MANGOAPP_MSG_TYPE_PROP, false);
 	ctx->atoms.opacityAtom = XInternAtom(ctx->dpy, OPACITY_PROP, false);
 	ctx->atoms.gamesRunningAtom = XInternAtom(ctx->dpy, GAMES_RUNNING_PROP, false);

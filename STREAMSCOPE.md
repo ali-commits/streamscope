@@ -15,6 +15,7 @@ below each start at Valve's Gamescope 3.17.0 (e6674a98118ca7b098b98a3874b8f195ae
 | `fix/centered-fullscreen-child` | WSI: a game's child window at its own mode inside a root-sized fullscreen toplevel flips (HDR, centred) as the toplevel's direct child when nothing else is mapped there; the cursor follows a committed buffer smaller than the window, like the picture; starts at `fix/offscreen-toplevel` |
 | `ags/cross-gpu` | Wayland backend on a host compositor that renders on another GPU: copy engine, explicit sync, per-second log (see Cross-GPU presentation); starts at `ags/main`, includes the `ags/prime-present` prototype |
 | `ags/game-identity` | Name the window and process after the game AGS runs (see Game identity); starts at `ags/main` |
+| `ags/sdr-offscreen-bypass` | WSI: a Wine window presented offscreen (`_WINE_ALLOW_FLIP=0` or under Wine's 1x1 dummy) shows its swapchain on the game's own toplevel with SDR output too, not only HDR; the layer marks that toplevel with `AGS_WSI_CONTENT_REDIRECT` and the compositor then takes only WSI frames there, dropping Wine's black blits of the empty offscreen window; `AGS_WSI_OFFSCREEN_TOPLEVEL=0` restores upstream (SDR through Xwayland); starts at `ags/cross-gpu` |
 
 The integration branch is `ags/main`. Its source integration commit
 `0852177a9af81a45545ae0c25f629ede2ee9ee79` has the same tree as Valve 3.17.0 with the former AGS patch applied.

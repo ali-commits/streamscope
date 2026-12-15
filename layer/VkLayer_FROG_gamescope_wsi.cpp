@@ -10,6 +10,7 @@
 #include "../src/color_helpers.h"
 #include "../src/layer_defines.h"
 #include "../src/Utils/Defer.h"
+#include "../src/ags_offscreen_redirect.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -595,6 +596,7 @@ namespace GamescopeWSILayer {
     xcb_window_t contentWindow = XCB_NONE; // AGS: where bypassed content shows, set by canBypassXWayland
     std::optional<xcb_window_t> ownToplevel;
     std::chrono::steady_clock::time_point ownToplevelCheckedAt{};
+    xcb_window_t markedToplevel = XCB_NONE; // carries ags_offscreen::k_redirectProp
     GamescopeLayerClient::Flags flags;
     bool hdrOutput;
 
@@ -637,9 +639,11 @@ namespace GamescopeWSILayer {
       // toplevel is transiently unmapped and refusing there wedges games
       // polling for HDR formats.
       // AGS: Gamescope never shows Wine's offscreen window, and with HDR output Wine's GDI blit
-      // onto the real toplevel stays black or stalls (an SDR swapchain) or drops HDR. So bypass it and put the
-      // content on the game's own toplevel (contentWindow). AGS_WSI_OFFSCREEN_TOPLEVEL=0 restores
-      // upstream: SDR falls back to Xwayland, HDR bypasses onto the hidden window.
+      // onto the real toplevel stays black or stalls (an SDR swapchain) or drops HDR; with SDR it
+      // costs one or two full-frame copies in Xwayland. So bypass it and put the content on the
+      // game's own toplevel (contentWindow), marked so the compositor drops Wine's own (black)
+      // blits there. AGS_WSI_OFFSCREEN_TOPLEVEL=0 restores upstream: SDR falls back to Xwayland,
+      // HDR bypasses onto the hidden window.
       bool offscreen = false;
       {
         auto allowFlip = xcb::getPropertyValue<uint32_t>(connection, window, "_WINE_ALLOW_FLIP");
@@ -655,20 +659,26 @@ namespace GamescopeWSILayer {
       contentWindow = window;
       if (offscreen) {
         static const bool s_toplevel = [] { const char *v = getenv("AGS_WSI_OFFSCREEN_TOPLEVEL"); return !v || strcmp(v, "0"); }();
-        // With SDR output the Xwayland path carries the picture; the stream of an SDR output
-        // with bypassed offscreen content came out black (Rayman Legends Retold).
-        if (s_toplevel && (hdrOutput || hdrColorspace)) {
+        if (s_toplevel) {
           // The lookup walks the root's children; games ask for surface state every frame.
           const auto now = std::chrono::steady_clock::now();
           if (now - ownToplevelCheckedAt > std::chrono::seconds(2)) {
             ownToplevel = xcb::getOwnToplevel(connection, uint32_t(getpid()));
             ownToplevelCheckedAt = now;
           }
-          if (auto own = ownToplevel) {
-            if (*own != window) {
-              contentWindow = *own;
-              return true;
+          if (uint32_t own = ags_offscreen::content_toplevel(s_toplevel, offscreen, ownToplevel.value_or(XCB_NONE), window)) {
+            if (own != markedToplevel) {
+              // Set before the first override so Wine's blits never land over the swapchain.
+              static const std::optional<xcb_atom_t> s_atom = xcb::getAtom(connection, ags_offscreen::k_redirectProp);
+              if (s_atom) {
+                const uint32_t one = 1;
+                xcb_change_property(connection, XCB_PROP_MODE_REPLACE, own, *s_atom, XCB_ATOM_CARDINAL, 32, 1, &one);
+                xcb_flush(connection);
+                markedToplevel = own;
+              }
             }
+            contentWindow = own;
+            return true;
           }
         }
         if (!hdrColorspace) {
