@@ -1105,7 +1105,10 @@ int main(int argc, char **argv)
 		setenv("STEAM_GAME_DISPLAY_0", base_server->get_nested_display_name(), 1);
 	}
 	setenv("GAMESCOPE_WAYLAND_DISPLAY", wlserver_get_wl_display_name(), 1);
-	if ( g_bExposeWayland )
+	// AGS_STREAMSCOPE_WAYLAND_GAMES=1: the game reaches Streamscope's own Wayland socket (Wine's
+	// Wayland driver), like --expose-wayland but keeping XDG_SESSION_TYPE=x11 and the rest.
+	const char *pszWaylandGames = getenv( "AGS_STREAMSCOPE_WAYLAND_GAMES" );
+	if ( g_bExposeWayland || ( pszWaylandGames && strcmp( pszWaylandGames, "1" ) == 0 ) )
 		setenv("WAYLAND_DISPLAY", wlserver_get_wl_display_name(), 1);
 
 #if HAVE_PIPEWIRE

@@ -131,9 +131,12 @@ Wine's Wayland driver (Proton-Wineland, GE-Proton, proton-cachyos with
 `PROTON_ENABLE_WAYLAND=1`) needs `wl_subcompositor` and `wp_viewporter`, and draws a game's
 GL or Vulkan frames into a subsurface of its `xdg_toplevel`. Streamscope offers both globals.
 Xwayland sees neither (`wp_viewporter` would turn on its resolution-change emulation), so
-X11 games are unchanged. A Wayland client still only reaches Streamscope when the game's
-environment has `WAYLAND_DISPLAY` set to Streamscope's socket (`--expose-wayland`, or
-`GAMESCOPE_WAYLAND_DISPLAY` copied into the game's environment).
+X11 games are unchanged. A Wayland client only reaches Streamscope when the game's
+environment has `WAYLAND_DISPLAY` set to Streamscope's socket: `--expose-wayland` (which also
+sets `XDG_SESSION_TYPE=wayland`), `AGS_STREAMSCOPE_WAYLAND_GAMES=1` (sets only
+`WAYLAND_DISPLAY` for the game Streamscope launches; `XDG_SESSION_TYPE` stays `x11` and
+nothing else changes; any other value is ignored), or `GAMESCOPE_WAYLAND_DISPLAY` copied into
+the game's environment.
 
 - A toplevel's content is the subsurface with a gamescope swapchain (the game's Vulkan frames),
   else the largest one it has committed while mapped (logged as `Content surface of window`).
