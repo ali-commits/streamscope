@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 // AGS: native Wayland clients, chiefly Wine's Wayland driver (winewayland.drv).
 // Wine needs wl_subcompositor and wp_viewporter, and draws a game's GL or Vulkan frames into a
@@ -34,13 +37,6 @@ namespace ags_wine_wayland
 		if ( surface.bSwapchain != content.bSwapchain )
 			return surface.bSwapchain;
 		return int64_t( surface.nWidth ) * surface.nHeight > int64_t( content.nWidth ) * content.nHeight;
-	}
-
-	// The toplevel's own commits only show while it has no content surface: Wine's GDI picture
-	// under a game is black, and would alternate with the game's frames.
-	inline bool drop_toplevel_commit( bool bHasContent, bool bForContent )
-	{
-		return bHasContent && !bForContent;
 	}
 
 	// The size a toplevel is asked for: the nested size when it wants to fill the output
@@ -96,5 +92,99 @@ namespace ags_wine_wayland
 		if ( nSurfaceSize <= 0 || nBufferSize <= 0 )
 			return nValue;
 		return int32_t( int64_t( nValue - nPos ) * nBufferSize / nSurfaceSize );
+	}
+
+	// The buffer pixels a wp_viewport source box (buffer coordinates) covers, clamped to the
+	// buffer. No source box (or a bad one) is the whole buffer.
+	struct Box
+	{
+		int32_t nX = 0;
+		int32_t nY = 0;
+		int32_t nWidth = 0;
+		int32_t nHeight = 0;
+		bool operator==( const Box & ) const = default;
+		bool covers( const Box &o ) const
+		{
+			return nX <= o.nX && nY <= o.nY && int64_t( nX ) + nWidth >= int64_t( o.nX ) + o.nWidth && int64_t( nY ) + nHeight >= int64_t( o.nY ) + o.nHeight;
+		}
+	};
+	inline Box source_pixels( double flX, double flY, double flWidth, double flHeight, int32_t nBufferWidth, int32_t nBufferHeight )
+	{
+		const Box whole{ 0, 0, nBufferWidth, nBufferHeight };
+		if ( !( flWidth > 0.0 && flHeight > 0.0 ) )
+			return whole;
+		const double flX1 = std::clamp( std::floor( flX ), 0.0, double( nBufferWidth ) );
+		const double flY1 = std::clamp( std::floor( flY ), 0.0, double( nBufferHeight ) );
+		const double flX2 = std::clamp( std::ceil( flX + flWidth ), flX1, double( nBufferWidth ) );
+		const double flY2 = std::clamp( std::ceil( flY + flHeight ), flY1, double( nBufferHeight ) );
+		if ( flX2 <= flX1 || flY2 <= flY1 )
+			return whole;
+		return { int32_t( flX1 ), int32_t( flY1 ), int32_t( flX2 - flX1 ), int32_t( flY2 - flY1 ) };
+	}
+
+	// A mapped surface of a native window with a buffer, in stacking order (bottom first), at
+	// its place in the toplevel (surface coordinates, the viewport's destination size).
+	struct TreeSurface
+	{
+		Box rect;
+		bool bOpaque = false;
+	};
+
+	// The surfaces that show, bottom first: one under an opaque surface that covers it is hidden.
+	inline std::vector<size_t> visible_surfaces( const std::vector<TreeSurface> &surfaces )
+	{
+		std::vector<size_t> visible;
+		for ( size_t i = 0; i < surfaces.size(); i++ )
+		{
+			bool bHidden = surfaces[ i ].rect.nWidth <= 0 || surfaces[ i ].rect.nHeight <= 0;
+			for ( size_t j = i + 1; j < surfaces.size() && !bHidden; j++ )
+				bHidden = surfaces[ j ].bOpaque && surfaces[ j ].rect.covers( surfaces[ i ].rect );
+			if ( !bHidden )
+				visible.push_back( i );
+		}
+		return visible;
+	}
+
+	// Paint the content alone, exactly like a single-surface window (scanout, copies and pacing
+	// unchanged): nothing shows, or only the content shows and it covers the toplevel (a
+	// fullscreen game). Otherwise every visible surface is a layer of the window.
+	inline bool content_only( const std::vector<TreeSurface> &surfaces, const std::vector<size_t> &visible, size_t nContent, Box toplevel )
+	{
+		if ( visible.empty() )
+			return true;
+		return visible.size() == 1 && visible[ 0 ] == nContent && surfaces[ nContent ].rect.covers( toplevel );
+	}
+
+	// At most nMax layers: the content and then the largest others, kept in stacking order.
+	inline std::vector<size_t> fit_layers( const std::vector<TreeSurface> &surfaces, const std::vector<size_t> &visible, size_t nContent, size_t nMax )
+	{
+		if ( visible.size() <= nMax )
+			return visible;
+		std::vector<size_t> keep = visible;
+		auto area = [&]( size_t i ) { return int64_t( surfaces[ i ].rect.nWidth ) * surfaces[ i ].rect.nHeight; };
+		std::stable_sort( keep.begin(), keep.end(), [&]( size_t a, size_t b )
+		{
+			if ( ( a == nContent ) != ( b == nContent ) )
+				return a == nContent;
+			return area( a ) > area( b );
+		} );
+		keep.resize( nMax );
+		std::sort( keep.begin(), keep.end() );
+		return keep;
+	}
+
+	// A layer samples texel (output + offset) * scale. Given the window's mapping from output to
+	// toplevel coordinates, the mapping that draws a surface's source box (texels) into its
+	// rectangle in the toplevel.
+	inline PointerMapping place_surface( PointerMapping window, Box rect, double flSrcX, double flSrcY, double flSrcWidth, double flSrcHeight )
+	{
+		if ( rect.nWidth <= 0 || rect.nHeight <= 0 || window.flScaleX == 0.0f || window.flScaleY == 0.0f )
+			return window;
+		PointerMapping m;
+		m.flScaleX = float( window.flScaleX * flSrcWidth / rect.nWidth );
+		m.flScaleY = float( window.flScaleY * flSrcHeight / rect.nHeight );
+		m.flOffsetX = float( window.flOffsetX - rect.nX / window.flScaleX + ( m.flScaleX != 0.0f ? flSrcX / m.flScaleX : 0.0 ) );
+		m.flOffsetY = float( window.flOffsetY - rect.nY / window.flScaleY + ( m.flScaleY != 0.0f ? flSrcY / m.flScaleY : 0.0 ) );
+		return m;
 	}
 }

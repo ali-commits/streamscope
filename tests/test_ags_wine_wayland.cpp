@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "../src/ags_wine_wayland.hpp"
 #include <cassert>
+#include <cmath>
 int main()
 {
 	using namespace ags_wine_wayland;
@@ -29,11 +30,6 @@ int main()
 	assert(takes_content({ 1280, 720, true }, true, { 1920, 1080 }));
 	assert(!takes_content({ 2560, 1440 }, true, { 1920, 1080, true }));
 
-	// Toplevel commits show only without a content surface.
-	assert(!drop_toplevel_commit(false, false));
-	assert(drop_toplevel_commit(true, false));
-	assert(!drop_toplevel_commit(true, true));
-
 	// Fullscreen and maximized fill the nested size, a normal window picks its own.
 	assert((toplevel_size(true, 1920, 1080) == Size{ 1920, 1080 }));
 	assert((toplevel_size(false, 1920, 1080) == Size{}));
@@ -61,4 +57,90 @@ int main()
 	assert(toplevel_to_buffer(1920, 0, 1920, 1280) == 1280);
 	assert(toplevel_to_buffer(10, 10, 800, 800) == 0);
 	assert(toplevel_to_buffer(5, 0, 0, 0) == 5);
+
+	// Source boxes: none is the whole buffer, fractions widen to whole pixels, all clamp.
+	assert((source_pixels(0, 0, 0, 0, 800, 600) == Box{ 0, 0, 800, 600 }));
+	assert((source_pixels(10, 20, 300, 200, 800, 600) == Box{ 10, 20, 300, 200 }));
+	assert((source_pixels(10.5, 20.25, 300, 200, 800, 600) == Box{ 10, 20, 301, 201 }));
+	assert((source_pixels(-5, -5, 900, 900, 800, 600) == Box{ 0, 0, 800, 600 }));
+	assert((source_pixels(900, 0, 10, 10, 800, 600) == Box{ 0, 0, 800, 600 }));
+
+	// A game: the toplevel's black GDI picture under an opaque client covering it shows the
+	// client alone.
+	const Box toplevel{ 0, 0, 1920, 1080 };
+	{
+		std::vector<TreeSurface> tree{ { toplevel, false }, { toplevel, true } };
+		auto visible = visible_surfaces(tree);
+		assert((visible == std::vector<size_t>{ 1 }));
+		assert(content_only(tree, visible, 1, toplevel));
+	}
+	// Only the toplevel (no subsurfaces) is the content alone.
+	{
+		std::vector<TreeSurface> tree{ { toplevel, false } };
+		assert(content_only(tree, visible_surfaces(tree), 0, toplevel));
+	}
+	// A client with alpha over the toplevel shows both.
+	{
+		std::vector<TreeSurface> tree{ { toplevel, false }, { toplevel, false } };
+		auto visible = visible_surfaces(tree);
+		assert((visible == std::vector<size_t>{ 0, 1 }));
+		assert(!content_only(tree, visible, 1, toplevel));
+	}
+	// A launcher: a child picture in part of an opaque GDI toplevel shows both.
+	{
+		std::vector<TreeSurface> tree{ { toplevel, true }, { { 100, 100, 640, 360 }, true } };
+		auto visible = visible_surfaces(tree);
+		assert((visible == std::vector<size_t>{ 0, 1 }));
+		assert(!content_only(tree, visible, 1, toplevel));
+	}
+	// A content below an opaque toplevel (no punch-through) is hidden; the toplevel shows.
+	{
+		std::vector<TreeSurface> tree{ { toplevel, true }, { toplevel, true } };
+		auto visible = visible_surfaces(tree);
+		assert((visible == std::vector<size_t>{ 1 }));
+		std::vector<TreeSurface> under{ { toplevel, true }, { toplevel, true } };
+		assert(!content_only(under, visible, 0, toplevel));
+	}
+	// A popup over a fullscreen game shows both.
+	{
+		std::vector<TreeSurface> tree{ { toplevel, false }, { toplevel, true }, { { 800, 400, 320, 200 }, false } };
+		auto visible = visible_surfaces(tree);
+		assert((visible == std::vector<size_t>{ 1, 2 }));
+		assert(!content_only(tree, visible, 1, toplevel));
+	}
+	// A content smaller than the toplevel is not the content alone.
+	{
+		std::vector<TreeSurface> tree{ { { 0, 0, 1280, 720 }, true } };
+		assert(!content_only(tree, visible_surfaces(tree), 0, toplevel));
+	}
+	// Nothing visible paints as before.
+	assert(content_only({}, {}, 0, toplevel));
+
+	// Over the budget: the content and the largest stay, in stacking order.
+	{
+		std::vector<TreeSurface> tree{ { { 0, 0, 10, 10 } }, { { 0, 0, 100, 100 } }, { { 0, 0, 5, 5 } }, { { 0, 0, 50, 50 } } };
+		assert((fit_layers(tree, { 0, 1, 2, 3 }, 2, 2) == std::vector<size_t>{ 1, 2 }));
+		assert((fit_layers(tree, { 0, 1, 2, 3 }, 2, 3) == std::vector<size_t>{ 1, 2, 3 }));
+		assert((fit_layers(tree, { 0, 1, 2, 3 }, 2, 8) == std::vector<size_t>{ 0, 1, 2, 3 }));
+	}
+
+	// Placement: a texel is (output + offset) * scale.
+	auto texel = [](PointerMapping m, float flX, float flY) { return std::pair{ (flX + m.flOffsetX) * m.flScaleX, (flY + m.flOffsetY) * m.flScaleY }; };
+	auto near = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
+	{
+		// Window 1:1 at the output origin, a 200x100 texture at (50, 60) at its own size.
+		PointerMapping m = place_surface({ 1.0f, 1.0f, 0.0f, 0.0f }, { 50, 60, 200, 100 }, 0, 0, 200, 100);
+		auto [x0, y0] = texel(m, 50, 60);
+		auto [x1, y1] = texel(m, 250, 160);
+		assert(near(x0, 0) && near(y0, 0) && near(x1, 200) && near(y1, 100));
+	}
+	{
+		// A window scaled 2x on the output and centred by 100,50: toplevel (50, 60) is at output
+		// (200, 170); a 400x200 source box at (40, 20) fills the surface's 200x100 rect.
+		PointerMapping window{ 0.5f, 0.5f, -100.0f, -50.0f };
+		PointerMapping m = place_surface(window, { 50, 60, 200, 100 }, 40, 20, 400, 200);
+		auto [x0, y0] = texel(m, 200, 170);
+		auto [x1, y1] = texel(m, 600, 370);
+		assert(near(x0, 40) && near(y0, 20) && near(x1, 440) && near(y1, 220));
+	}
 }

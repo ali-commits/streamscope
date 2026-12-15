@@ -183,6 +183,10 @@ ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf )
 		std::move( pReleasePoint ),
 	};
 	newEntry.arrival_ns = get_time_in_nanos();
+	struct wlr_fbox source;
+	wlr_surface_get_buffer_source_box( surf, &source );
+	newEntry.sourcePixels = ags_wine_wayland::source_pixels( source.x, source.y, source.width, source.height, buf->width, buf->height );
+	newEntry.root = wlr_surface_get_root_surface( surf );
 	newEntry.damageExtents = *pixman_region32_extents( &surf->buffer_damage );
 	if ( wl_surf->x11_surface && wl_surf->x11_surface->override_surface && wl_surf->x11_surface->override_surface != surf )
 	{
@@ -370,8 +374,7 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	else if ( auto *pOwner = wlserver_subsurface_owner( wlr_surface ) )
 	{
 		// AGS: Wine draws a game's GL or Vulkan frames into a subsurface of its toplevel. One of
-		// them is the window's content; the others are not painted, so their buffers go straight
-		// back instead of piling up until the surface dies.
+		// them is the window's content; steamcompmgr paints the others as layers of the window.
 		auto candidate = []( struct wlr_surface *pSurface ) -> ags_wine_wayland::Candidate
 		{
 			wlserver_wl_surface_info *pInfo = get_wl_surface_info( pSurface );
@@ -404,6 +407,10 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 			pOwner->nContentY = nY;
 			pOwner->nContentWidth = wlr_surface->current.width;
 			pOwner->nContentHeight = wlr_surface->current.height;
+			wlserver_xdg_commit( std::move( entry ) );
+		}
+		else if ( wlr_surface_get_root_surface( wlr_surface )->mapped )
+		{
 			wlserver_xdg_commit( std::move( entry ) );
 		}
 		else

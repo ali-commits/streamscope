@@ -5112,7 +5112,7 @@ struct wlr_renderer *vulkan_renderer_create( void )
 	return &renderer->base;
 }
 
-gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb )
+gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb, const ags_wine_wayland::Box *pSource )
 {
 
 	struct wlr_dmabuf_attributes dmabuf = {0};
@@ -5133,6 +5133,13 @@ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struc
 
 	uint32_t width = buf->width;
 	uint32_t height = buf->height;
+	if ( pSource && pSource->nWidth > 0 && pSource->nHeight > 0 &&
+		 pSource->nX >= 0 && pSource->nY >= 0 && pSource->nX + pSource->nWidth <= buf->width && pSource->nY + pSource->nHeight <= buf->height )
+	{
+		src = (uint8_t *)src + size_t( pSource->nY ) * stride + size_t( pSource->nX ) * DRMFormatGetBPP( drmFormat );
+		width = pSource->nWidth;
+		height = pSource->nHeight;
+	}
 
 	VkBufferCreateInfo bufferCreateInfo = {
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -5186,7 +5193,8 @@ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struc
 		return nullptr;
 	}
 
-	memcpy( dst, src, stride * height );
+	// A cropped source ends inside the buffer: copy no further than its last row.
+	memcpy( dst, src, stride * ( height - 1 ) + size_t( width ) * DRMFormatGetBPP( drmFormat ) );
 
 	g_device.vk.UnmapMemory( g_device.device(), bufferMemory );
 

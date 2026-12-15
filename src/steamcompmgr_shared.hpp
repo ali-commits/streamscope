@@ -9,6 +9,8 @@
 #include "xwayland_ctx.hpp"
 #include "Timeline.h"
 #include "gamescope-control-protocol.h"
+#include "ags_wine_wayland.hpp"
+#include <unordered_map>
 
 struct commit_t;
 struct wlserver_vk_swapchain_feedback;
@@ -116,11 +118,30 @@ struct steamcompmgr_xwayland_win_t
 	xwayland_ctx_t *ctx;
 };
 
+// AGS: the newest buffer of a native window's surface other than its content (Wine's GDI
+// toplevel, child windows, popups), painted as a layer of the window. The commit holds the
+// buffer and its sync points; its texture is made when it is first painted.
+struct XdgTreeSurface_t
+{
+	gamescope::Rc<commit_t> commit;
+	ags_wine_wayland::Box source;
+	std::shared_ptr<gamescope::CReleaseTimelinePoint> pReleasePoint;
+	bool bImported = false;
+	std::vector<PooledImage_t> images;
+	size_t uNextImage = 0;
+};
+
 struct steamcompmgr_xdg_win_t
 {
 	uint32_t id;
 
 	struct wlserver_xdg_surface_info surface;
+
+	// Owned by steamcompmgr: the window's other surfaces, and whether the last paint drew the
+	// whole tree in toplevel coordinates (else the content alone, as an X11 window).
+	std::unordered_map<struct wlr_surface *, XdgTreeSurface_t> treeSurfaces;
+	bool bPaintTree = false;
+	size_t uPaintedSurfaces = 0;
 };
 
 struct Rect

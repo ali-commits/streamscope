@@ -139,8 +139,25 @@ environment has `WAYLAND_DISPLAY` set to Streamscope's socket (`--expose-wayland
   else the largest one it has committed while mapped (logged as `Content surface of window`).
   A surface is content of one window only; it stops being content when Wine detaches it
   (destroys its `wl_subsurface`). Its frames are the window's frames: paced, scaled, scanned out and captured
-  like an X11 game's. Frame callbacks reach it. The toplevel's own frames show only while it
-  has no content subsurface. Other subsurfaces are not painted; their buffers go straight back.
+  like an X11 game's.
+- A window paints its content alone, exactly as above, when nothing else of it shows: every
+  other surface with a buffer is under an opaque surface that covers it, and the content
+  covers the toplevel (a fullscreen game). Opaque means the buffer format has no alpha, the
+  opaque region covers the surface, or a swapchain asked for opaque composite alpha.
+- Otherwise (a launcher drawn with GDI into the toplevel's shm buffer, child windows, a popup
+  over a game) every visible surface of the toplevel's tree is a layer of the window, in
+  stacking order, at its place in the toplevel and its viewport destination size. The window
+  is then sized, scaled and fitted by its toplevel size, and the pointer and cursor use
+  toplevel coordinates. Logged as `Window N paints M surface(s)` when the count changes.
+- Surfaces other than the content keep their newest buffer (the one before is released) and
+  are imported when first painted: a shm buffer uploads only its viewport source box, a dmabuf
+  is copied (its source box) into an image of the surface's own after the client's fences.
+  Their presentation feedback is discarded. A surface leaving the tree releases its buffer at
+  the window's next paint. With more surfaces than free layers (8, less the window's place and
+  3 kept for cursor and overlays) the content and the largest stay; the log says how many fit.
+- Every surface of the tree gets the window's frame callbacks.
+- A shm buffer is imported at every commit (Wine reuses its GDI buffers; a memoized copy
+  showed the first picture forever). Dmabufs keep their memoized texture.
 - A toplevel that asks for fullscreen or maximized is configured at the size of the `wl_output`
   it sees (server 0's, the nested size), again when that size changes, and again after a re-map.
 - The window's size is its surface size. The cursor and touch input map between the painted
@@ -152,9 +169,9 @@ environment has `WAYLAND_DISPLAY` set to Streamscope's socket (`--expose-wayland
   buffers released at once and gets no frame callbacks, like a hidden surface elsewhere.
   `N commits wait for a window` (every 64) means Xwayland commits pile up.
 
-Not done: painting more than one surface per window (launchers with a GDI picture beside a
-GL child, video overlays), the viewport source box (the content buffer is scaled by
-Streamscope's own fit), popups for pointer input, HDR for Wayland surfaces in the WSI layer.
+Not done: xdg_popup surfaces (Wine uses subsurfaces), the content's viewport source box
+when it is smaller than its buffer while the tree is painted (the buffer around it shows),
+popups for pointer input, HDR for Wayland surfaces in the WSI layer.
 
 ## Upstream candidates
 

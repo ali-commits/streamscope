@@ -1827,6 +1827,30 @@ static steamcompmgr_win_t * find_win( xwayland_ctx_t *ctx, struct wlr_surface *s
 
 static gamescope::CBufferMemoizer s_BufferMemos;
 
+// A dmabuf keeps its texture for its life. A shm buffer is copied when it is imported and the
+// client draws into it again after the release, so it is imported at every commit (a memoized
+// copy would show its first picture forever: Wine's GDI windows reuse their shm buffers).
+static gamescope::Rc<CVulkanTexture> import_buffer_texture( struct wlr_buffer *buf, const ags_wine_wayland::Box *pSource = nullptr )
+{
+	if ( gamescope::OwningRc<CVulkanTexture> pTexture = s_BufferMemos.LookupVulkanTexture( buf ) )
+		return pTexture;
+
+	struct wlr_dmabuf_attributes dmabuf = {0};
+	gamescope::OwningRc<gamescope::IBackendFb> pBackendFb;
+	const bool bDmabuf = wlr_buffer_get_dmabuf( buf, &dmabuf );
+	if ( bDmabuf )
+		pBackendFb = GetBackend()->ImportDmabufToBackend( &dmabuf );
+
+	gamescope::OwningRc<CVulkanTexture> pOwnedTexture = vulkan_create_texture_from_wlr_buffer( buf, std::move( pBackendFb ), pSource );
+	if ( pOwnedTexture == nullptr )
+		return nullptr;
+
+	gamescope::Rc<CVulkanTexture> pTexture = pOwnedTexture;
+	if ( bDmabuf )
+		s_BufferMemos.MemoizeBuffer( buf, std::move( pOwnedTexture ) );
+	return pTexture;
+}
+
 // This really needs cleanup, this function is so silly...
 static gamescope::Rc<commit_t>
 import_commit (
@@ -1860,30 +1884,11 @@ import_commit (
 		commit->fifo = false;
 	}
 
-	if ( gamescope::OwningRc<CVulkanTexture> pTexture = s_BufferMemos.LookupVulkanTexture( buf ) )
-	{
-		// Going from OwningRc -> Rc now.
-		commit->vulkanTex = pTexture;
-		return commit;
-	}
-
-	struct wlr_dmabuf_attributes dmabuf = {0};
-	gamescope::OwningRc<gamescope::IBackendFb> pBackendFb;
-	if ( wlr_buffer_get_dmabuf( buf, &dmabuf ) )
-	{
-		pBackendFb = GetBackend()->ImportDmabufToBackend( &dmabuf );
-	}
-
-	gamescope::OwningRc<CVulkanTexture> pOwnedTexture = vulkan_create_texture_from_wlr_buffer( buf, std::move( pBackendFb ) );
-
-	if ( pOwnedTexture == nullptr ) {
+	commit->vulkanTex = import_buffer_texture( buf );
+	if ( commit->vulkanTex == nullptr ) {
 		// Failed to create Vulkan texture from Wayland buffer for some reason.
 		return nullptr;
 	}
-
-	commit->vulkanTex = pOwnedTexture;
-
-	s_BufferMemos.MemoizeBuffer( buf, std::move( pOwnedTexture ) );
 
 	return commit;
 }
@@ -2429,6 +2434,9 @@ void MouseCursor::GetDesiredSize( int& nWidth, int &nHeight )
 static ags_wine_wayland::ContentRect xdg_content_rect( steamcompmgr_win_t *w )
 {
 	const wlserver_xdg_surface_info &info = w->xdg().surface;
+	// A painted surface tree is drawn in toplevel coordinates, which are the pointer's.
+	if ( w->xdg().bPaintTree )
+		return { 0, 0, info.nSurfaceWidth, info.nSurfaceHeight, info.nSurfaceWidth, info.nSurfaceHeight };
 	return { info.nContentX, info.nContentY, info.nContentWidth, info.nContentHeight, info.nBufferWidth, info.nBufferHeight };
 }
 
@@ -2466,7 +2474,7 @@ bool MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, str
 	bool isFocusWindow = (window == m_ctx->focus.focusWindow);
 	// AGS: paint_window sizes and centres the focus window from its committed buffer, which
 	// for a bypassed child (a 1920 game in a 2412 toplevel) is not the X geometry; match it.
-	if ( isFocusWindow )
+	if ( isFocusWindow && !( window->type == steamcompmgr_win_type_t::XDG && window->xdg().bPaintTree ) )
 	{
 		if ( commit_t *pCommit = get_window_last_done_commit_peek( window ); pCommit && pCommit->vulkanTex )
 		{
@@ -2720,7 +2728,11 @@ paint_window_commit( const gamescope::Rc<commit_t> &lastCommit, steamcompmgr_win
 		// Typically XWayland would do a blit here to avoid that, but when we
 		// are using the bypass layer, we don't get that, so we need to handle
 		// this case explicitly.
-		if (w == scaleW) {
+		if ( w == scaleW && w->type == steamcompmgr_win_type_t::XDG && w->xdg().bPaintTree ) {
+			// AGS: a native window's surface tree is drawn in its toplevel's coordinates.
+			sourceWidth = baseWidth = std::max<int32_t>( w->xdg().surface.nSurfaceWidth, 1 );
+			sourceHeight = baseHeight = std::max<int32_t>( w->xdg().surface.nSurfaceHeight, 1 );
+		} else if (w == scaleW) {
 			sourceWidth = layer->tex->width();
 			sourceHeight = layer->tex->height();
 
@@ -2859,6 +2871,249 @@ paint_window_commit( const gamescope::Rc<commit_t> &lastCommit, steamcompmgr_win
 	return layer;
 }
 
+static PooledImage_t *GetPooledImage( std::vector<PooledImage_t> &images, size_t &uNextImage, uint32_t uWidth, uint32_t uHeight, uint32_t uDrmFormat, const CVulkanTexture::createFlags &imageFlags, const char *pszName );
+static std::optional<VulkanTimelinePoint_t> GetBufferWait( PooledImage_t &image, const std::shared_ptr<gamescope::CAcquireTimelinePoint> &pAcquirePoint, struct wlr_buffer *pBuffer );
+
+// AGS: the surfaces of a native (XDG) window that have something to paint, bottom first.
+struct XdgPaintTree_t
+{
+	std::vector<struct wlr_surface *> surfaces;
+	std::vector<ags_wine_wayland::TreeSurface> rects;
+	std::vector<size_t> visible;
+	size_t nContent = SIZE_MAX;
+	// The content's viewport source box, in buffer pixels.
+	struct wlr_fbox contentSource = {};
+};
+
+// Layers left for what paint_all draws over the window (cursor, overlays, notification).
+static constexpr int k_nXdgTreeReservedLayers = 3;
+
+static bool xdg_surface_opaque( struct wlr_surface *pSurface )
+{
+	// A game's swapchain is opaque when it says so, whatever its format's alpha.
+	wlserver_wl_surface_info *pInfo = get_wl_surface_info( pSurface );
+	if ( pInfo && pInfo->swapchain_feedback && pInfo->swapchain_feedback->vk_composite_alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR )
+		return true;
+	// wlroots sets the whole surface for a buffer format without alpha.
+	pixman_box32_t box = { 0, 0, pSurface->current.width, pSurface->current.height };
+	return pixman_region32_contains_rectangle( &pSurface->opaque_region, &box ) == PIXMAN_REGION_IN;
+}
+
+// Walks the window's mapped surface tree. True when it is painted as a tree; false keeps the
+// content alone, painted exactly as before. Forgets the buffers of surfaces no longer in it.
+static bool xdg_collect_tree( steamcompmgr_win_t *w, const gamescope::Rc<commit_t> &lastCommit, XdgPaintTree_t &tree )
+{
+	struct Walk_t
+	{
+		XdgPaintTree_t *pTree;
+		std::vector<struct wlr_surface *> all;
+	} walk{ &tree, {} };
+
+	auto &treeSurfaces = w->xdg().treeSurfaces;
+	int32_t nToplevelWidth = 0, nToplevelHeight = 0;
+	{
+		wlserver_lock();
+		struct wlr_surface *pMain = w->main_surface();
+		if ( pMain && pMain->mapped )
+		{
+			nToplevelWidth = pMain->current.width;
+			nToplevelHeight = pMain->current.height;
+			wlr_surface_for_each_surface( pMain, []( struct wlr_surface *pSurface, int nX, int nY, void *pData )
+			{
+				Walk_t *pWalk = (Walk_t *)pData;
+				pWalk->all.push_back( pSurface );
+				if ( !wlr_surface_has_buffer( pSurface ) || pSurface->current.width <= 0 || pSurface->current.height <= 0 )
+					return;
+				pWalk->pTree->surfaces.push_back( pSurface );
+				pWalk->pTree->rects.push_back( { { nX, nY, pSurface->current.width, pSurface->current.height }, xdg_surface_opaque( pSurface ) } );
+			}, &walk );
+		}
+		for ( size_t i = 0; i < tree.surfaces.size(); i++ )
+		{
+			if ( tree.surfaces[ i ] == lastCommit->surf )
+				wlr_surface_get_buffer_source_box( tree.surfaces[ i ], &tree.contentSource );
+		}
+		wlserver_unlock();
+	}
+
+	// Forget surfaces that left the tree; their commits unlock their buffers, outside the lock.
+	for ( auto it = treeSurfaces.begin(); it != treeSurfaces.end(); )
+	{
+		if ( std::find( walk.all.begin(), walk.all.end(), it->first ) == walk.all.end() )
+			it = treeSurfaces.erase( it );
+		else
+			++it;
+	}
+
+	// Keep the surfaces with a buffer to paint: their newest commit, or the content's.
+	size_t nKept = 0;
+	for ( size_t i = 0; i < tree.surfaces.size(); i++ )
+	{
+		const bool bTreeSurface = treeSurfaces.contains( tree.surfaces[ i ] );
+		if ( !bTreeSurface && tree.surfaces[ i ] != lastCommit->surf )
+			continue;
+		if ( !bTreeSurface )
+			tree.nContent = nKept;
+		tree.surfaces[ nKept ] = tree.surfaces[ i ];
+		tree.rects[ nKept ] = tree.rects[ i ];
+		nKept++;
+	}
+	tree.surfaces.resize( nKept );
+	tree.rects.resize( nKept );
+
+	tree.visible = ags_wine_wayland::visible_surfaces( tree.rects );
+	const bool bTree = !ags_wine_wayland::content_only( tree.rects, tree.visible, tree.nContent, { 0, 0, nToplevelWidth, nToplevelHeight } );
+	const size_t uPainted = bTree ? tree.visible.size() : 1;
+	if ( uPainted != w->xdg().uPaintedSurfaces )
+	{
+		xwm_log.infof( "Window %u paints %zu surface(s)%s", w->xdg().id, uPainted, bTree ? " as layers" : ", its content alone" );
+		w->xdg().uPaintedSurfaces = uPainted;
+	}
+	return bTree;
+}
+
+// The texture of a surface's newest commit, made when first painted. A dmabuf is copied
+// (its source box) into an image of the surface's own: the composite has no per-layer clip,
+// and the copy waits for the client's rendering.
+static gamescope::Rc<CVulkanTexture> xdg_tree_surface_texture( XdgTreeSurface_t &surface )
+{
+	commit_t *pCommit = surface.commit.get();
+	if ( surface.bImported )
+		return pCommit->vulkanTex;
+	surface.bImported = true;
+
+	struct wlr_dmabuf_attributes dmabuf = {0};
+	if ( !wlr_buffer_get_dmabuf( pCommit->buf, &dmabuf ) )
+	{
+		pCommit->vulkanTex = import_buffer_texture( pCommit->buf, &surface.source );
+		return pCommit->vulkanTex;
+	}
+
+	gamescope::Rc<CVulkanTexture> pBuffer = import_buffer_texture( pCommit->buf );
+	if ( !pBuffer )
+		return nullptr;
+
+	PooledImage_t *pImage = nullptr;
+	if ( pBuffer->transferSrc() && !pBuffer->isYcbcr() )
+	{
+		CVulkanTexture::createFlags imageFlags;
+		imageFlags.bSampled = true;
+		imageFlags.bTransferSrc = true;
+		imageFlags.bTransferDst = true;
+		pImage = GetPooledImage( surface.images, surface.uNextImage, surface.source.nWidth, surface.source.nHeight, pBuffer->drmFormat(), imageFlags, "native surface" );
+	}
+	std::optional<VulkanTimelinePoint_t> oWait = pImage ? GetBufferWait( *pImage, pCommit->pAcquirePoint, pCommit->buf ) : std::nullopt;
+	if ( !oWait )
+	{
+		// shortcut: shown whole and unsynchronised; a video plane or a failed copy, rare in launchers.
+		xwm_log.debugf( "Native surface buffer shown without a copy" );
+		pCommit->vulkanTex = pBuffer;
+		return pCommit->vulkanTex;
+	}
+
+	std::unique_ptr<CVulkanCmdBuffer> pCmdBuffer = g_device.commandBuffer();
+	if ( oWait->pTimelineSemaphore )
+		pCmdBuffer->AddDependency( oWait->pTimelineSemaphore, oWait->ulPoint );
+	const VkImageCopy region =
+	{
+		.srcSubresource = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
+		.srcOffset = { surface.source.nX, surface.source.nY, 0 },
+		.dstSubresource = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
+		.dstOffset = { 0, 0, 0 },
+		.extent = { uint32_t( surface.source.nWidth ), uint32_t( surface.source.nHeight ), 1 },
+	};
+	pCmdBuffer->copyImageRegions( pBuffer, pImage->pTexture, std::span<const VkImageCopy>( &region, 1 ) );
+	if ( surface.pReleasePoint )
+		pCmdBuffer->AddReleasePoint( std::move( surface.pReleasePoint ) );
+	vulkan_wait( g_device.submit( std::move( pCmdBuffer ) ), true );
+
+	pCommit->vulkanTex = pImage->pTexture;
+	return pCommit->vulkanTex;
+}
+
+// Replaces the window's layer with one per visible surface of its tree, each at its place in the
+// toplevel (whose coordinates paint_window_commit mapped to the output), honouring its viewport.
+static FrameInfo_t::Layer_t *paint_xdg_tree( steamcompmgr_win_t *w, const gamescope::Rc<commit_t> &lastCommit, const XdgPaintTree_t &tree,
+	struct FrameInfo_t *frameInfo, FrameInfo_t::Layer_t *pWindowLayer )
+{
+	const FrameInfo_t::Layer_t windowLayer = *pWindowLayer;
+	const int nFirst = frameInfo->layers.count() - 1;
+	frameInfo->layers.truncate( nFirst );
+
+	const ags_wine_wayland::PointerMapping window{ windowLayer.scale.x, windowLayer.scale.y, windowLayer.offset.x, windowLayer.offset.y };
+	const size_t uMax = size_t( std::max( 1, k_nMaxLayers - nFirst - k_nXdgTreeReservedLayers ) );
+	const std::vector<size_t> layers = ags_wine_wayland::fit_layers( tree.rects, tree.visible, tree.nContent, uMax );
+	if ( layers.size() < tree.visible.size() )
+	{
+		static size_t s_uLastDropped = 0;
+		if ( s_uLastDropped != tree.visible.size() - layers.size() )
+			xwm_log.infof( "Window %u: %zu of %zu surfaces fit the layers, the smallest are not painted", w->xdg().id, layers.size(), tree.visible.size() );
+		s_uLastDropped = tree.visible.size() - layers.size();
+	}
+
+	FrameInfo_t::Layer_t *pFirst = nullptr;
+	for ( size_t i : layers )
+	{
+		gamescope::Rc<CVulkanTexture> pTexture;
+		double flSrcX = 0.0, flSrcY = 0.0, flSrcWidth = 0.0, flSrcHeight = 0.0;
+		if ( i == tree.nContent )
+		{
+			// The commit's own texture: a pre-emptive upscale was made for the content alone.
+			pTexture = lastCommit->vulkanTex;
+			if ( !pTexture )
+				continue;
+			// shortcut: a content source box smaller than its buffer also shows the buffer around
+			// it (no per-layer clip); Wine gives the content the whole buffer. Crop it like the
+			// other surfaces if a client does not.
+			const bool bSource = tree.contentSource.width > 0 && tree.contentSource.height > 0;
+			flSrcX = bSource ? tree.contentSource.x : 0.0;
+			flSrcY = bSource ? tree.contentSource.y : 0.0;
+			flSrcWidth = bSource ? tree.contentSource.width : pTexture->width();
+			flSrcHeight = bSource ? tree.contentSource.height : pTexture->height();
+		}
+		else
+		{
+			auto it = w->xdg().treeSurfaces.find( tree.surfaces[ i ] );
+			if ( it == w->xdg().treeSurfaces.end() || !( pTexture = xdg_tree_surface_texture( it->second ) ) )
+				continue;
+			flSrcWidth = pTexture->width();
+			flSrcHeight = pTexture->height();
+		}
+
+		FrameInfo_t::Layer_t *pLayer = frameInfo->layers.push();
+		if ( !pLayer )
+			break;
+		*pLayer = windowLayer;
+		pLayer->tex = pTexture;
+		if ( i == tree.nContent )
+		{
+			pLayer->colorspace = lastCommit->colorspace();
+		}
+		else
+		{
+			pLayer->colorspace = pTexture->isYcbcr() ? GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU :
+				VkColorSpaceToGamescopeAppTextureColorSpace( pTexture->format(), VK_COLOR_SPACE_SRGB_NONLINEAR_KHR );
+			pLayer->hdr_metadata_blob = nullptr;
+		}
+		pLayer->ctm = pLayer->colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_SCRGB ? s_scRGB709To2020Matrix : nullptr;
+		const ags_wine_wayland::PointerMapping m = ags_wine_wayland::place_surface( window, tree.rects[ i ].rect, flSrcX, flSrcY, flSrcWidth, flSrcHeight );
+		pLayer->scale = { m.flScaleX, m.flScaleY };
+		pLayer->offset = { m.flOffsetX, m.flOffsetY };
+		// Layers above the window's first stack like override windows.
+		if ( pFirst && windowLayer.zpos == g_zposBase )
+			pLayer->zpos = g_zposOverride;
+		if ( !pFirst )
+			pFirst = pLayer;
+	}
+
+	if ( pFirst )
+		return pFirst;
+	// Nothing could be painted: keep the window's own layer.
+	FrameInfo_t::Layer_t *pLayer = frameInfo->layers.push();
+	*pLayer = windowLayer;
+	return pLayer;
+}
+
 static bool
 paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *scaleW, struct FrameInfo_t *frameInfo,
 			  MouseCursor *cursor, PaintWindowFlags flags = 0, float flOpacityScale = 1.0f, steamcompmgr_win_t *fit = nullptr )
@@ -2889,7 +3144,16 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 		}
 	}
 
+	// AGS: a native window paints its whole surface tree unless its content alone shows.
+	XdgPaintTree_t tree;
+	const bool bTree = w && w == scaleW && w->type == steamcompmgr_win_type_t::XDG && lastCommit != nullptr && xdg_collect_tree( w, lastCommit, tree );
+	if ( w && w->type == steamcompmgr_win_type_t::XDG )
+		w->xdg().bPaintTree = bTree;
+
 	FrameInfo_t::Layer_t *layer = paint_window_commit( lastCommit, w, scaleW, frameInfo, cursor, flags, flOpacityScale, fit );
+
+	if ( layer && bTree )
+		layer = paint_xdg_tree( w, lastCommit, tree, frameInfo, layer );
 
 	if ( layer && ( flags & PaintWindowFlag::BasePlane ) )
 	{
@@ -7149,7 +7413,15 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 		// subsurface with each swapchain) and clears these pointers while holding it.
 		wlr_surface *main_surface = w->main_surface();
 		wlr_surface *current_surface = w->current_surface();
-		if ( main_surface != nullptr )
+		if ( main_surface != nullptr && w->type == steamcompmgr_win_type_t::XDG )
+		{
+			// Every surface of a native window is painted with it (or hidden under its content).
+			wlr_surface_for_each_surface( main_surface, []( struct wlr_surface *pSurface, int, int, void *pNow )
+			{
+				wlserver_send_frame_done( pSurface, (const struct timespec *)pNow );
+			}, &now );
+		}
+		else if ( main_surface != nullptr )
 		{
 			wlserver_send_frame_done(main_surface, &now);
 		}
@@ -8883,10 +9155,6 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 
 	bool for_current_surface = !w->override_surface() || w->current_surface() == reslistentry.surf;
 
-	// A native client's toplevel shows only while it has no content subsurface.
-	if ( w->type == steamcompmgr_win_type_t::XDG )
-		bOnlyCurrentSurface |= ags_wine_wayland::drop_toplevel_commit( w->override_surface() != nullptr, for_current_surface );
-
 	// The WSI layer can show a Wine offscreen child's frames on the game's toplevel. Wine still
 	// commits its own (black) picture to that toplevel at the window's size, which cannot be
 	// merged over a frame of another size and would alternate with the game's frames.
@@ -9165,6 +9433,36 @@ void check_new_xwayland_res(xwayland_ctx_t *ctx)
 	}
 }
 
+// AGS: a commit of a native window's surface other than its content keeps the newest buffer
+// to paint as a layer; the one before goes back to the client.
+static void update_xdg_tree_surface( steamcompmgr_win_t *w, ResListEntry_t &entry )
+{
+	// shortcut: presentation feedback of these surfaces is discarded, not reported presented; report it if a client paces on it.
+	wlserver_lock();
+	wlserver_present_timing_discard( entry.present_timing );
+	wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
+	wlserver_unlock();
+
+	gamescope::Rc<commit_t> commit = new commit_t;
+	commit->win_seq = w->seq;
+	commit->surf = entry.surf;
+	commit->buf = entry.buf;
+	commit->pAcquirePoint = std::move( entry.pAcquirePoint );
+
+	auto [ it, bNew ] = w->xdg().treeSurfaces.try_emplace( entry.surf );
+	XdgTreeSurface_t &surface = it->second;
+	gamescope::Rc<commit_t> previous = std::move( surface.commit );
+	surface.commit = std::move( commit );
+	surface.source = entry.sourcePixels;
+	surface.pReleasePoint = std::move( entry.pReleasePoint );
+	surface.bImported = false;
+
+	w->receivedDoneCommit = true;
+	// A fullscreen game's hidden surfaces do not cost it a repaint.
+	if ( bNew || w->xdg().bPaintTree )
+		hasRepaint = true;
+}
+
 void check_new_xdg_res()
 {
 	std::vector<ResListEntry_t> tmp_queue = wlserver_xdg_commit_queue();
@@ -9173,7 +9471,8 @@ void check_new_xdg_res()
 		steamcompmgr_win_t *w = nullptr;
 		for ( const auto &xdg_win : g_steamcompmgr_xdg_wins )
 		{
-			if ( xdg_win->xdg().surface.main_surface == entry.surf || xdg_win->xdg().surface.override_surface == entry.surf )
+			if ( xdg_win->xdg().surface.main_surface == entry.surf || xdg_win->xdg().surface.override_surface == entry.surf ||
+				 ( entry.root && xdg_win->xdg().surface.main_surface == entry.root ) )
 			{
 				w = xdg_win.get();
 				break;
@@ -9190,6 +9489,13 @@ void check_new_xdg_res()
 			xwm_log.debugf( "xdg commit for a surface without a window" );
 			continue;
 		}
+		if ( entry.surf != w->current_surface() )
+		{
+			update_xdg_tree_surface( w, entry );
+			continue;
+		}
+		// A surface that became the content leaves the tree's buffers.
+		w->xdg().treeSurfaces.erase( entry.surf );
 		update_wayland_res( g_steamcompmgr_xdg_done_commits, w, entry );
 	}
 }
