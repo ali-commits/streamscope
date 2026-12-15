@@ -3246,6 +3246,11 @@ paint_override_underlays( global_focus_t *pFocus, steamcompmgr_win_t *scaleW, st
 
 // AGS_REMOTE is set: the window is hidden and the picture goes to a remote device. Compositor thread.
 static bool s_bAgsRemote = false;
+// AGS_REMOTE: a ready frame latched in a vblank pass (every FIFO frame) is captured at the end of
+// the pass, after the game's frame callback and presentation feedback. Captured first, the wait
+// came out of the game's next frame and a 4K FIFO game fell to about 30 fps.
+static bool s_bAgsRemoteVBlankPass = false;
+static bool s_bAgsRemoteReadyPending = false;
 
 #if HAVE_PIPEWIRE
 static void pick_decoration_windows( focus_t *pFocus );
@@ -8902,7 +8907,12 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
 	w->receivedDoneCommit = true;
 #if HAVE_PIPEWIRE
 	if (ags_capture_on_ready() && pipewire_is_streaming())
-		paint_pipewire(true);
+	{
+		if ( s_bAgsRemoteVBlankPass )
+			s_bAgsRemoteReadyPending = true;
+		else
+			paint_pipewire(true);
+	}
 #endif
 	return gamescope::CommitQueue::SelectionResult::Ready;
 }
@@ -11147,6 +11157,8 @@ steamcompmgr_main(int argc, char **argv)
 		if ( bVRR )
 			vblank = vblank || bVRRCanFlip;
 
+		s_bAgsRemoteVBlankPass = s_bAgsRemote && vblank;
+
 		bool flush_root = false;
 
 		if ( inputCounter != lastPublishedInputCounter )
@@ -11896,8 +11908,11 @@ steamcompmgr_main(int argc, char **argv)
 		}
 
 #if HAVE_PIPEWIRE
+		s_bAgsRemoteVBlankPass = false;
+		if ( std::exchange( s_bAgsRemoteReadyPending, false ) && pipewire_is_streaming() )
+			paint_pipewire( true );
 		// Drive on vblank, not the timer: under VRR the timer starves (page flips re-arm it).
-		if ( vblank && pipewire_is_streaming() )
+		else if ( vblank && pipewire_is_streaming() )
 			paint_pipewire();
 		// Lost: the graph ended, or the host closed the events socket (it exited or dropped the remote).
 		if ( s_bAgsRemote && ( pipewire_lost() || ags_ready::remote_hung_up() ) )
