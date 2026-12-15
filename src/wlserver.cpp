@@ -681,6 +681,17 @@ static void handle_wl_surface_commit( struct wl_listener *l, void *data )
 	xwayland_surface_commit(surf->wlr);
 }
 
+static void xdg_toplevel_remove_listeners( wlserver_xdg_surface_info *info )
+{
+	if ( !info->bToplevelListeners )
+		return;
+
+	wl_list_remove( &info->request_maximize.link );
+	wl_list_remove( &info->request_fullscreen.link );
+	wl_list_remove( &info->toplevel_destroy.link );
+	info->bToplevelListeners = false;
+}
+
 static void wlserver_xdg_surface_info_finish( struct wlserver_xdg_surface_info *info )
 {
 	{
@@ -700,6 +711,7 @@ static void wlserver_xdg_surface_info_finish( struct wlserver_xdg_surface_info *
 	wl_list_remove( &info->map.link );
 	wl_list_remove( &info->unmap.link );
 	wl_list_remove( &info->destroy.link );
+	xdg_toplevel_remove_listeners( info );
 }
 
 static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
@@ -2170,8 +2182,84 @@ static void waylandy_surface_destroy(struct wl_listener *listener, void *data) {
 		wlserver_surface->xdg_surface = nullptr;
 }
 
+// Ported from upstream gamescope 25fd89c (BSD-2): a fullscreen or maximized toplevel fills the
+// nested size, any other picks its own (0x0). Wine asks for fullscreen for a game's window.
+static void xdg_toplevel_apply_state( struct wlr_xdg_toplevel *toplevel )
+{
+	const bool bMaximized = toplevel->requested.maximized;
+	const bool bFullscreen = toplevel->requested.fullscreen;
+	// The size of the wl_output native clients see (filter_global), the nested size until it exists.
+	gamescope_xwayland_server_t *pServer = wlserver_get_xwayland_server( 0 );
+	struct wlr_output *pOutput = pServer ? pServer->get_output() : nullptr;
+	const ags_wine_wayland::Size size = ags_wine_wayland::toplevel_size( bMaximized || bFullscreen,
+		pOutput ? pOutput->width : g_nNestedWidth, pOutput ? pOutput->height : g_nNestedHeight );
+
+	if ( !toplevel->base->initialized )
+	{
+		toplevel->scheduled.maximized = bMaximized;
+		toplevel->scheduled.fullscreen = bFullscreen;
+		toplevel->scheduled.width = size.nWidth;
+		toplevel->scheduled.height = size.nHeight;
+		return;
+	}
+
+	wlr_xdg_toplevel_set_maximized( toplevel, bMaximized );
+	wlr_xdg_toplevel_set_fullscreen( toplevel, bFullscreen );
+	wlr_xdg_toplevel_set_size( toplevel, size.nWidth, size.nHeight );
+}
+
+static void xdg_toplevel_destroy( struct wl_listener *listener, void *data )
+{
+	wlserver_xdg_surface_info *info = wl_container_of( listener, info, toplevel_destroy );
+	xdg_toplevel_remove_listeners( info );
+}
+
+static void xdg_toplevel_request_state( wlserver_xdg_surface_info *info )
+{
+	if ( struct wlr_xdg_toplevel *toplevel = info->main_surface ? wlr_xdg_toplevel_try_from_wlr_surface( info->main_surface ) : nullptr )
+		xdg_toplevel_apply_state( toplevel );
+}
+
+static void xdg_toplevel_request_maximize( struct wl_listener *listener, void *data )
+{
+	wlserver_xdg_surface_info *info = wl_container_of( listener, info, request_maximize );
+	xdg_toplevel_request_state( info );
+}
+
+static void xdg_toplevel_request_fullscreen( struct wl_listener *listener, void *data )
+{
+	wlserver_xdg_surface_info *info = wl_container_of( listener, info, request_fullscreen );
+	xdg_toplevel_request_state( info );
+}
+
+// A new nested size (AGS output mode, Follow the game) reaches the toplevels that fill it.
+static void xdg_toplevels_follow_nested_size()
+{
+	std::unique_lock lock( g_wlserver_xdg_shell_windows_lock );
+	for ( const auto &pWindow : wlserver.xdg_wins )
+	{
+		wlserver_xdg_surface_info &info = pWindow->xdg().surface;
+		struct wlr_xdg_toplevel *toplevel = info.bToplevelListeners && info.main_surface ? wlr_xdg_toplevel_try_from_wlr_surface( info.main_surface ) : nullptr;
+		if ( toplevel && ( toplevel->requested.fullscreen || toplevel->requested.maximized ) )
+			xdg_toplevel_apply_state( toplevel );
+	}
+}
+
 void xdg_toplevel_new(struct wl_listener *listener, void *data)
 {
+	struct wlr_xdg_toplevel *toplevel = (struct wlr_xdg_toplevel *)data;
+	wlserver_wl_surface_info *pSurfaceInfo = get_wl_surface_info( toplevel->base->surface );
+	wlserver_xdg_surface_info *info = pSurfaceInfo ? pSurfaceInfo->xdg_surface : nullptr;
+	if ( !info || info->bToplevelListeners )
+		return;
+
+	info->request_maximize.notify = xdg_toplevel_request_maximize;
+	wl_signal_add( &toplevel->events.request_maximize, &info->request_maximize );
+	info->request_fullscreen.notify = xdg_toplevel_request_fullscreen;
+	wl_signal_add( &toplevel->events.request_fullscreen, &info->request_fullscreen );
+	info->toplevel_destroy.notify = xdg_toplevel_destroy;
+	wl_signal_add( &toplevel->events.destroy, &info->toplevel_destroy );
+	info->bToplevelListeners = true;
 }
 
 wlserver_xdg_surface_info* waylandy_type_surface_new(struct wl_client *client, struct wlr_surface *surface)
@@ -3790,6 +3878,10 @@ void wlserver_set_xwayland_server_mode( size_t idx, int w, int h, int nRefreshmH
 	}
 
 	wl_log.infof("Updating mode for xwayland server #%zu: %dx%d@%d", idx, w, h, gamescope::ConvertmHzToHz( nRefreshmHz ) );
+
+	// Native clients see server 0's output (filter_global).
+	if ( idx == 0 )
+		xdg_toplevels_follow_nested_size();
 }
 
 // Definitely not very efficient if we end up with
