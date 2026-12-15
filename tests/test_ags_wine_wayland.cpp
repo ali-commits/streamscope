@@ -116,6 +116,36 @@ int main()
 	// Nothing visible paints as before.
 	assert(content_only({}, {}, 0, toplevel));
 
+	// A launcher in a 1:1 follow window: Wine's GDI buffer (852x526) is larger than the window
+	// (792x447) and cropped by its viewport. Drawn whole and fitted by the buffer it filled 93%
+	// x 85% of the window; as a layer its source box fills the window edge to edge.
+	{
+		const Box window{ 0, 0, 792, 447 };
+		const Box crop = source_pixels(0, 0, 792, 447, 852, 526);
+		assert(!content_fills(crop, 852, 526, window, true));
+		assert(!content_fills(crop, 852, 526, window, false));
+		std::vector<TreeSurface> tree{ { window, false } };
+		assert(!content_only(tree, visible_surfaces(tree), 0, window, false));
+		const PointerMapping m = place_surface({ 1.0f, 1.0f, 0.0f, 0.0f }, window, crop.nX, crop.nY, crop.nWidth, crop.nHeight);
+		assert(m.flScaleX == 1.0f && m.flScaleY == 1.0f && m.flOffsetX == 0.0f && m.flOffsetY == 0.0f);
+		// The output's last pixel samples the picture's last texel, not the buffer's.
+		assert(int((791 + m.flOffsetX) * m.flScaleX) == 791 && int((446 + m.flOffsetY) * m.flScaleY) == 446);
+	}
+	// A buffer scaled by its viewport (1188x670 shown at 792x447): in a 1:1 follow window nothing
+	// rescales the content alone, so it is a layer drawn at the window's size.
+	{
+		const Box window{ 0, 0, 792, 447 };
+		const Box whole = source_pixels(0, 0, 0, 0, 1188, 670);
+		assert(!content_fills(whole, 1188, 670, window, true));
+		const PointerMapping m = place_surface({ 1.0f, 1.0f, 0.0f, 0.0f }, window, 0, 0, 1188, 670);
+		assert(m.flScaleX == 1.5f && std::abs(m.flScaleY - 670.0f / 447.0f) < 1e-6f);
+	}
+	// The fast path stays: a buffer the window's own size, or a fullscreen game whose smaller
+	// swapchain a viewport scales up (fitted to the output like an X11 game).
+	assert(content_fills(source_pixels(0, 0, 0, 0, 792, 447), 792, 447, { 0, 0, 792, 447 }, true));
+	assert(content_fills(source_pixels(0, 0, 0, 0, 1280, 720), 1280, 720, toplevel, false));
+	assert(content_fills(source_pixels(0, 0, 1280, 720, 1280, 720), 1280, 720, toplevel, false));
+
 	// Over the budget: the content and the largest stay, in stacking order.
 	{
 		std::vector<TreeSurface> tree{ { { 0, 0, 10, 10 } }, { { 0, 0, 100, 100 } }, { { 0, 0, 5, 5 } }, { { 0, 0, 50, 50 } } };

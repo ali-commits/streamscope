@@ -146,7 +146,9 @@ the game's environment.
   like an X11 game's.
 - A window paints its content alone, exactly as above, when nothing else of it shows: every
   other surface with a buffer is under an opaque surface that covers it, and the content
-  covers the toplevel (a fullscreen game). Opaque means the buffer format has no alpha, the
+  covers the toplevel (a fullscreen game) with its whole buffer: no viewport crop, and in a 1:1
+  follow window a buffer of the content's own size (the content alone is fitted by its buffer).
+  Opaque means the buffer format has no alpha, the
   opaque region covers the surface, or a swapchain asked for opaque composite alpha.
 - Otherwise (a launcher drawn with GDI into the toplevel's shm buffer, child windows, a popup
   over a game) every visible surface of the toplevel's tree is a layer of the window, in

@@ -145,14 +145,26 @@ namespace ags_wine_wayland
 		return visible;
 	}
 
+	// The content alone is drawn from its whole buffer, fitted by the buffer's size. That fills its
+	// rectangle only when the viewport crops nothing (Wine keeps a GDI buffer larger than a shrunk
+	// window and crops it) and, in a 1:1 follow window where nothing rescales, the buffer is the
+	// rectangle's own size. A fitted fullscreen game scaled by a viewport stays the content alone.
+	inline bool content_fills( Box source, int32_t nBufferWidth, int32_t nBufferHeight, Box rect, bool bOneToOne )
+	{
+		if ( !( source == Box{ 0, 0, nBufferWidth, nBufferHeight } ) )
+			return false;
+		return !bOneToOne || ( rect.nWidth == nBufferWidth && rect.nHeight == nBufferHeight );
+	}
+
 	// Paint the content alone, exactly like a single-surface window (scanout, copies and pacing
-	// unchanged): nothing shows, or only the content shows and it covers the toplevel (a
-	// fullscreen game). Otherwise every visible surface is a layer of the window.
-	inline bool content_only( const std::vector<TreeSurface> &surfaces, const std::vector<size_t> &visible, size_t nContent, Box toplevel )
+	// unchanged): nothing shows, or only the content shows, it covers the toplevel (a fullscreen
+	// game) and its buffer fills it (content_fills). Otherwise every visible surface is a layer
+	// of the window, placed by its viewport.
+	inline bool content_only( const std::vector<TreeSurface> &surfaces, const std::vector<size_t> &visible, size_t nContent, Box toplevel, bool bContentFills = true )
 	{
 		if ( visible.empty() )
 			return true;
-		return visible.size() == 1 && visible[ 0 ] == nContent && surfaces[ nContent ].rect.covers( toplevel );
+		return visible.size() == 1 && visible[ 0 ] == nContent && surfaces[ nContent ].rect.covers( toplevel ) && bContentFills;
 	}
 
 	// At most nMax layers: the content and then the largest others, kept in stacking order.

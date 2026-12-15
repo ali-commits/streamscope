@@ -2911,6 +2911,7 @@ static bool xdg_collect_tree( steamcompmgr_win_t *w, const gamescope::Rc<commit_
 
 	auto &treeSurfaces = w->xdg().treeSurfaces;
 	int32_t nToplevelWidth = 0, nToplevelHeight = 0;
+	int32_t nContentBufferWidth = 0, nContentBufferHeight = 0;
 	{
 		wlserver_lock();
 		struct wlr_surface *pMain = w->main_surface();
@@ -2931,7 +2932,11 @@ static bool xdg_collect_tree( steamcompmgr_win_t *w, const gamescope::Rc<commit_
 		for ( size_t i = 0; i < tree.surfaces.size(); i++ )
 		{
 			if ( tree.surfaces[ i ] == lastCommit->surf )
+			{
 				wlr_surface_get_buffer_source_box( tree.surfaces[ i ], &tree.contentSource );
+				nContentBufferWidth = tree.surfaces[ i ]->current.buffer_width;
+				nContentBufferHeight = tree.surfaces[ i ]->current.buffer_height;
+			}
 		}
 		wlserver_unlock();
 	}
@@ -2965,7 +2970,10 @@ static bool xdg_collect_tree( steamcompmgr_win_t *w, const gamescope::Rc<commit_
 		tree.rects[ tree.nContent ].bOpaque = true;
 
 	tree.visible = ags_wine_wayland::visible_surfaces( tree.rects );
-	const bool bTree = !ags_wine_wayland::content_only( tree.rects, tree.visible, tree.nContent, { 0, 0, nToplevelWidth, nToplevelHeight } );
+	const bool bContentFills = tree.nContent == SIZE_MAX || ags_wine_wayland::content_fills(
+		ags_wine_wayland::source_pixels( tree.contentSource.x, tree.contentSource.y, tree.contentSource.width, tree.contentSource.height, nContentBufferWidth, nContentBufferHeight ),
+		nContentBufferWidth, nContentBufferHeight, tree.rects[ tree.nContent ].rect, g_bAgsFollowOneToOne );
+	const bool bTree = !ags_wine_wayland::content_only( tree.rects, tree.visible, tree.nContent, { 0, 0, nToplevelWidth, nToplevelHeight }, bContentFills );
 	const size_t uPainted = bTree ? tree.visible.size() : 1;
 	if ( uPainted != w->xdg().uPaintedSurfaces )
 	{
