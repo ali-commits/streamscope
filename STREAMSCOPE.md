@@ -179,6 +179,61 @@ Not done: xdg_popup surfaces (Wine uses subsurfaces), the content's viewport sou
 when it is smaller than its buffer while the tree is painted (the buffer around it shows),
 popups for pointer input, HDR for Wayland surfaces in the WSI layer.
 
+## Play a local game on another device (AGS_REMOTE)
+
+A game playing in Streamscope's window on this host can move to a paired device and back without
+a restart. AGS sets one root window property on Xwayland display 0 (the game's `DISPLAY`) and
+clears it again; while it is never set nothing below runs.
+
+| Variable | Effect |
+| --- | --- |
+| `AGS_CAPTURE_ON_DEMAND` | `1`: no PipeWire node at startup (no session graph client, no PipeWire thread). One is made only while `AGS_REMOTE` is set. AGS sets it for local play. Unset keeps the startup node on the session graph |
+
+`AGS_REMOTE` is an 8-bit `STRING` or `UTF8_STRING`, one line of space separated `key=value`
+tokens, any order, each key once, nothing else:
+
+```
+seq=<u32> pipewire=<socket> events=<socket> mode=<W>x<H>@<Hz> [game=<W>x<H>]
+```
+
+- `pipewire`: the PipeWire socket to serve the capture node on (the private media graph), an
+  absolute path of at most 107 bytes with no whitespace.
+- `events`: a listening `SOCK_STREAM` Unix socket (same limits) Streamscope connects to for the
+  lines below.
+- `mode`: the device's output, W and H 2 to 8192 (odd values rounded down), Hz 1 to 240.
+- `game`: the game screen size, default the mode's size.
+
+Set (`xprop -root -f AGS_REMOTE 8s -set AGS_REMOTE "seq=1 pipewire=... events=... mode=1920x1080@60"`):
+Streamscope connects to `events`, drops its current PipeWire node, takes the output and game sizes
+from `mode` and `game` (as `AGS_OUTPUT_MODE` does), hides its window (unmapped with a null buffer,
+held over the focus pass), draws the cursor into the picture, and serves a fresh `Video/Source`
+node on `pipewire`, waiting at most 2 s for it. While set, the window's own configures and refresh
+changes are only remembered, and `AGS_OUTPUT_MODE` keeps working (its `output-mode` lines also go
+to `events`). The same value again does nothing; a new value moves the capture to the new graph and
+socket and keeps the window hidden.
+
+Clear (`xprop -root -remove AGS_REMOTE`, or an empty value): the node is dropped (and the startup
+node made again on the session graph unless `AGS_CAPTURE_ON_DEMAND=1`), the window's last
+configured size and refresh and the game size from before are applied again, and the window shows.
+
+Streamscope deletes the property itself after a refusal and when the PipeWire connection ends on
+its own (graph gone or stream error), so the game is back in its window. It is never left hidden
+without a working capture node.
+
+Lines on `events`, in the `AGS_EVENT_FD` format (one write each, at most 127 bytes):
+
+| Line | When |
+| --- | --- |
+| `remote seq=<n> result=connected node=<id> width=<W> height=<H> refresh=<Hz>` | the node exists on `pipewire` |
+| `remote seq=<n> result=refused:<reason>` | `format` (bad value), `events` (no connection, so not seen), `pipewire` (no node within 2 s) |
+| `remote seq=<n> result=replaced` | to the old socket, when a new value takes over |
+| `remote seq=<n> result=cleared` | the property was cleared, or a bad value ended a running remote |
+| `remote seq=<n> result=lost` | the PipeWire connection ended; the window is back |
+| `output-mode seq=...` | as on `AGS_EVENT_FD`, for `AGS_OUTPUT_MODE` with a sequence |
+
+Tests: `tests/test_ags_remote.cpp` (format and output ownership). The set and clear cycle against a
+live PipeWire consumer is not tested yet.
+
 ## Upstream candidates
 
 The PipeWire startup guard is a candidate for upstream review because it fixes

@@ -119,6 +119,7 @@ static const int g_nBaseCursorScale = 36;
 #include "ags_identity.hpp"
 #include "ags_follow_window.hpp"
 #include "ags_wine_wayland.hpp"
+#include "ags_remote.hpp"
 #if HAVE_PIPEWIRE
 #include "pipewire.hpp"
 #endif
@@ -3243,6 +3244,9 @@ paint_override_underlays( global_focus_t *pFocus, steamcompmgr_win_t *scaleW, st
 		paint_window( pFocus, pFocus->overrideUnderlayWindows[i], scaleW, frameInfo, cursor, PaintWindowFlag::NoFilter | flags, 1.0f, pFocus->overrideWindow );
 }
 
+// AGS_REMOTE is set: the window is hidden and the picture goes to a remote device. Compositor thread.
+static bool s_bAgsRemote = false;
+
 #if HAVE_PIPEWIRE
 static void pick_decoration_windows( focus_t *pFocus );
 static void carry_override_underlay( focus_t *pFocus, steamcompmgr_win_t *pPreviousOverride, const std::vector<steamcompmgr_win_t*> &vecPreviousUnderlays );
@@ -3549,7 +3553,8 @@ static bool paint_pipewire(bool fromReady = false)
 	}
 
 	// PipeWire is the remote view; preserve the compositor's cursor semantics.
-	if (!bCursorApart && pFocus->inputFocusWindow && pFocus->cursor && ShouldDrawCursor())
+	// A remote device has no host cursor: draw it into the picture.
+	if (!bCursorApart && pFocus->inputFocusWindow && pFocus->cursor && ( ShouldDrawCursor() || s_bAgsRemote ))
 		pFocus->cursor->paint(pFocus->inputFocusWindow,
 		    pFocus->focusWindow == pFocus->inputFocusWindow ? fit : nullptr, &frameInfo);
 
@@ -6162,7 +6167,7 @@ determine_and_apply_focus( global_focus_t *pFocus )
 	{
 		if ( pFocus->focusWindow )
 		{
-			pFocus->GetNestedHints()->SetVisible( true );
+			pFocus->GetNestedHints()->SetVisible( !s_bAgsRemote );
 			if ( previousLocalFocus.focusWindow != pFocus->focusWindow )
 			{
 				pFocus->GetNestedHints()->SetTitle( pFocus->focusWindow->title );
@@ -7517,6 +7522,129 @@ static inline float santitize_float( float f )
 #endif
 }
 
+#if HAVE_PIPEWIRE
+// AGS_REMOTE (ags_remote.hpp). Runs on the compositor thread, which also paints PipeWire frames, so
+// no capture buffer is in flight while the PipeWire state is torn down or rebuilt.
+static ags_remote::Request s_AgsRemote;
+
+// Output globals; the caller holds ags_remote::g_OutputMutex.
+static void ags_remote_write_mode( const ags_remote::Mode &mode )
+{
+	g_nOutputWidth = mode.width;
+	g_nOutputHeight = mode.height;
+	g_nOutputRefresh = mode.refresh_mhz;
+	g_nNestedRefresh = mode.nested_refresh_mhz;
+	g_nNestedWidth = mode.game_width;
+	g_nNestedHeight = mode.game_height;
+}
+
+static void ags_remote_apply_xwayland_mode()
+{
+	wlserver_lock();
+	wlserver_set_xwayland_server_mode( 0, g_nNestedWidth, g_nNestedHeight, g_nOutputRefresh );
+	wlserver_unlock();
+	MakeFocusDirty();
+	hasRepaint = true;
+}
+
+static void ags_remote_delete_property( xwayland_ctx_t *ctx )
+{
+	XDeleteProperty( ctx->dpy, ctx->root, ctx->atoms.agsRemote );
+	XFlush( ctx->dpy );
+}
+
+// Back to the window: the last line (result may be null), capture back to the session graph or to
+// none, the window's own output size, and the window shown again by the focus pass.
+static void ags_remote_end( xwayland_ctx_t *ctx, const char *result, bool bDeleteProperty )
+{
+	if ( !s_bAgsRemote )
+		return;
+	if ( result )
+		ags_ready::emit_remote( "remote seq=%u result=%s\n", s_AgsRemote.seq, result );
+	ags_ready::close_remote();
+	if ( stop_pipewire() && !ags_remote::capture_on_demand() && !init_pipewire() )
+		xwm_log.errorf( "AGS_REMOTE: the session PipeWire node did not come back" );
+
+	ags_remote::Mode window;
+	bool bRestore;
+	{
+		std::lock_guard lock( ags_remote::g_OutputMutex );
+		bRestore = ags_remote::g_Output.End( window );
+		if ( bRestore )
+			ags_remote_write_mode( window );
+	}
+	if ( bRestore )
+		ags_remote_apply_xwayland_mode();
+	s_bAgsRemote = false;
+	s_AgsRemote = {};
+	if ( bDeleteProperty )
+		ags_remote_delete_property( ctx );
+	xwm_log.infof( "AGS_REMOTE %s: window output %ux%u", result ? result : "ended", g_nOutputWidth, g_nOutputHeight );
+}
+
+static void ags_remote_refuse( xwayland_ctx_t *ctx, const ags_remote::Request &request, const char *reason )
+{
+	xwm_log.errorf( "AGS_REMOTE refused: %s", reason );
+	if ( ags_ready::remote_fd < 0 && !request.events.empty() )
+		ags_ready::connect_remote( request.events.c_str() );
+	ags_ready::emit_remote( "remote seq=%u result=refused:%s\n", request.seq, reason );
+	if ( s_bAgsRemote )
+		ags_remote_end( ctx, nullptr, false );
+	ags_ready::close_remote();
+	ags_remote_delete_property( ctx );
+}
+
+static void ags_remote_begin( xwayland_ctx_t *ctx, const ags_remote::Request &request )
+{
+	if ( s_bAgsRemote && request == s_AgsRemote )
+		return;
+	// A new value while remote: the old receiver is told, the window stays hidden.
+	if ( s_bAgsRemote )
+	{
+		ags_ready::emit_remote( "remote seq=%u result=replaced\n", s_AgsRemote.seq );
+		ags_ready::close_remote();
+	}
+	if ( !ags_ready::connect_remote( request.events.c_str() ) )
+		return ags_remote_refuse( ctx, request, "events" );
+	if ( !stop_pipewire() )
+		return ags_remote_refuse( ctx, request, "pipewire" );
+
+	{
+		std::lock_guard lock( ags_remote::g_OutputMutex );
+		const ags_remote::Mode current{ g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh, g_nNestedRefresh, g_nNestedWidth, g_nNestedHeight };
+		ags_remote_write_mode( ags_remote::g_Output.Begin( current, request ) );
+	}
+	ags_remote_apply_xwayland_mode();
+	s_bAgsRemote = true;
+	s_AgsRemote = request;
+
+	// After the mode: the capture node starts at the device's size.
+	if ( !init_pipewire( request.pipewire.c_str() ) )
+		return ags_remote_refuse( ctx, request, "pipewire" );
+
+	ags_ready::emit_remote( "remote seq=%u result=connected node=%u width=%u height=%u refresh=%d\n",
+	                        request.seq, get_pipewire_stream_node_id(), g_nOutputWidth, g_nOutputHeight,
+	                        gamescope::ConvertmHzToHz( g_nOutputRefresh ) );
+	xwm_log.infof( "AGS_REMOTE seq %u: output %ux%u refresh %d mHz game %dx%d, node %u",
+	               request.seq, g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh, g_nNestedWidth, g_nNestedHeight,
+	               get_pipewire_stream_node_id() );
+}
+
+static void ags_remote_property( xwayland_ctx_t *ctx )
+{
+	const ags_remote::Parsed parsed = ags_remote::parse( get_string_prop( ctx, ctx->root, ctx->atoms.agsRemote ) );
+	if ( parsed.clear )
+		ags_remote_end( ctx, "cleared", false );
+	else if ( parsed.reason )
+	{
+		ags_remote_end( ctx, "cleared", false );
+		ags_remote_refuse( ctx, parsed.request, parsed.reason );
+	}
+	else
+		ags_remote_begin( ctx, parsed.request );
+}
+#endif
+
 static void
 handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 {
@@ -7951,9 +8079,16 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 				ags_ready::emit( "output-mode seq=%u width=%u height=%u refresh=%d hdr=%u result=%s%s\n",
 				                 values[6], mode.width, mode.height, gamescope::ConvertmHzToHz( mode.refresh_mhz ),
 				                 mode.hdr, reason ? "refused:" : "applied", reason ? reason : "" );
+				ags_ready::emit_remote( "output-mode seq=%u width=%u height=%u refresh=%d hdr=%u result=%s%s\n",
+				                        values[6], mode.width, mode.height, gamescope::ConvertmHzToHz( mode.refresh_mhz ),
+				                        mode.hdr, reason ? "refused:" : "applied", reason ? reason : "" );
 			}
 		}
 	}
+#if HAVE_PIPEWIRE
+	if ( ev->atom == ctx->atoms.agsRemote )
+		ags_remote_property( ctx );
+#endif
 	// AGS: 1 while the host's receiver draws the cursor (AGS_CURSOR_FD).
 	if ( ev->atom == ctx->atoms.agsCursorApart )
 	{
@@ -9901,6 +10036,7 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
 	ctx->atoms.gamescopeXWaylandModeControl = XInternAtom( ctx->dpy, "GAMESCOPE_XWAYLAND_MODE_CONTROL", false );
 	ctx->atoms.agsOutputMode = XInternAtom( ctx->dpy, "AGS_OUTPUT_MODE", false );
 	ctx->atoms.agsCursorApart = XInternAtom( ctx->dpy, "AGS_CURSOR_APART", false );
+	ctx->atoms.agsRemote = XInternAtom( ctx->dpy, "AGS_REMOTE", false );
 	ctx->atoms.gamescopeFPSLimit = XInternAtom( ctx->dpy, "GAMESCOPE_FPS_LIMIT", false );
 	ctx->atoms.gamescopeKeyboardLayout = XInternAtom( ctx->dpy, "GAMESCOPE_KEYBOARD_LAYOUT", false );
 	ctx->atoms.gamescopeLimiterFeedback = XInternAtom( ctx->dpy, "GAMESCOPE_LIMITER_FEEDBACK", false );
@@ -11742,6 +11878,8 @@ steamcompmgr_main(int argc, char **argv)
 		// Drive on vblank, not the timer: under VRR the timer starves (page flips re-arm it).
 		if ( vblank && pipewire_is_streaming() )
 			paint_pipewire();
+		if ( s_bAgsRemote && pipewire_lost() )
+			ags_remote_end( root_ctx, "lost", true );
 #endif
 
 		update_vrr_atoms(root_ctx, false, &flush_root);

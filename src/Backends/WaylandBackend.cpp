@@ -15,6 +15,7 @@
 #include "ags_dmabuf_feedback.hpp"
 #include "ags_cross_gpu.hpp"
 #include "ags_follow_window.hpp"
+#include "ags_remote.hpp"
 
 #include <cstring>
 #include <unordered_map>
@@ -2064,8 +2065,7 @@ namespace gamescope
              ( oSize->first != g_nOutputWidth || oSize->second != g_nOutputHeight ) )
         {
             xdg_log.infof( "Follow window: %ux%u", oSize->first, oSize->second );
-            g_nOutputWidth  = oSize->first;
-            g_nOutputHeight = oSize->second;
+            ags_remote::SetWindowSize( g_nOutputWidth, g_nOutputHeight, oSize->first, oSize->second );
             m_Planes[0].RequestDecorCommit();
             force_repaint();
         }
@@ -2550,7 +2550,7 @@ namespace gamescope
         {
             // TODO(strategy): We should pick the largest refresh rate.
             xdg_log.infof( "Changed refresh to: %.3fhz", ConvertmHzToHz( (float) nLargestRefreshRateMhz ) );
-            g_nOutputRefresh = nLargestRefreshRateMhz;
+            ags_remote::SetWindowRefresh( g_nOutputRefresh, nLargestRefreshRateMhz );
         }
     }
 
@@ -2590,18 +2590,20 @@ namespace gamescope
             nWidth  = WaylandScaleToLogical( g_nOutputWidth, uScale );
             nHeight = WaylandScaleToLogical( g_nOutputHeight, uScale );
         }
-        g_nOutputWidth  = WaylandScaleToPhysical( nWidth, uScale );
-        g_nOutputHeight = WaylandScaleToPhysical( nHeight, uScale );
+        uint32_t uWidth  = WaylandScaleToPhysical( nWidth, uScale );
+        uint32_t uHeight = WaylandScaleToPhysical( nHeight, uScale );
 
         // A floating window keeps the followed game window's size whatever the host suggests.
         if ( !m_pParent && IsFloating() )
         {
             if ( auto oSize = m_pConnector->FollowPhysicalSize( uScale ) )
             {
-                g_nOutputWidth  = oSize->first;
-                g_nOutputHeight = oSize->second;
+                uWidth  = oSize->first;
+                uHeight = oSize->second;
             }
         }
+        // AGS_REMOTE owns the output: the window's size is kept for when it ends.
+        ags_remote::SetWindowSize( g_nOutputWidth, g_nOutputHeight, uWidth, uHeight );
 
         m_bUnmappedAwaitingConfigure = false;
 
@@ -2636,7 +2638,7 @@ namespace gamescope
             if ( nRefresh && nRefresh != g_nOutputRefresh )
             {
                 xdg_log.infof( "Changed refresh to: %.3fhz", ConvertmHzToHz( (float) nRefresh ) );
-                g_nOutputRefresh = nRefresh;
+                ags_remote::SetWindowRefresh( g_nOutputRefresh, nRefresh );
             }
 
             m_pConnector->SetHostCompositorIsCurrentlyVRR( false );
@@ -2791,7 +2793,7 @@ namespace gamescope
         static uint32_t s_uGlobalFractionalScale = 120;
         if ( s_uGlobalFractionalScale != uScale )
         {
-            if ( m_bHasRecievedScale )
+            if ( m_bHasRecievedScale && !ags_remote::RemoteOwnsOutput() )
             {
                 g_nOutputWidth  = ( g_nOutputWidth  * uScale ) / m_uFractionalScale;
                 g_nOutputHeight = ( g_nOutputHeight * uScale ) / m_uFractionalScale;

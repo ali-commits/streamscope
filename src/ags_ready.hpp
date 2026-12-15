@@ -7,9 +7,12 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 namespace ags_ready
@@ -47,10 +50,13 @@ namespace ags_ready
 		});
 	}
 
+	// AGS_REMOTE's events socket. Only the compositor thread opens, writes and closes it.
+	inline int remote_fd = -1;
+
 	template <typename... Args>
-	inline void emit(const char *format, Args... args)
+	inline void write_line(int target, const char *format, Args... args)
 	{
-		if (fd < 0)
+		if (target < 0)
 			return;
 		// One atomic write, below PIPE_BUF even with the longest numeric fields.
 		char line[128];
@@ -66,7 +72,7 @@ namespace ags_ready
 		if (pthread_sigmask(SIG_BLOCK, &blocked, &previous))
 			return;
 		sigpending(&pending);
-		if (write(fd, line, size) != size)
+		if (write(target, line, size) != size)
 		{
 			dropped.fetch_add(1, std::memory_order_relaxed);
 			if (errno == EPIPE && !sigismember(&pending, SIGPIPE))
@@ -76,6 +82,46 @@ namespace ags_ready
 			}
 		}
 		pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+	}
+
+	template <typename... Args>
+	inline void emit(const char *format, Args... args)
+	{
+		write_line(fd, format, args...);
+	}
+
+	template <typename... Args>
+	inline void emit_remote(const char *format, Args... args)
+	{
+		write_line(remote_fd, format, args...);
+	}
+
+	// Connects to a listening SOCK_STREAM Unix socket; writes never block.
+	inline bool connect_remote(const char *path)
+	{
+		sockaddr_un address{};
+		address.sun_family = AF_UNIX;
+		if (strlen(path) >= sizeof(address.sun_path))
+			return false;
+		strcpy(address.sun_path, path);
+		int socket_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (socket_fd < 0)
+			return false;
+		if (connect(socket_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) ||
+		    fcntl(socket_fd, F_SETFL, fcntl(socket_fd, F_GETFL) | O_NONBLOCK))
+		{
+			close(socket_fd);
+			return false;
+		}
+		remote_fd = socket_fd;
+		return true;
+	}
+
+	inline void close_remote()
+	{
+		if (remote_fd >= 0)
+			close(remote_fd);
+		remote_fd = -1;
 	}
 
 	inline void mapped(uint64_t window, pid_t pid, uint32_t appid)
