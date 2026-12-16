@@ -1,3 +1,4 @@
+#include "ags_remote.hpp"
 #include "ags_rate.hpp"
 // Try to figure out when vblank is and notify steamcompmgr to render some time before it
 
@@ -205,7 +206,11 @@ namespace gamescope
 			if ( !bPreemptive )
 				m_ulRollingMaxDrawTime = ulNewRollingDrawTime;
 
-			ulOffset = ulNewRollingDrawTime + ulRedZone;
+			// Hidden Wayland still reports draw time, including the synchronous
+			// PipeWire wait. Feeding it back advances the next FIFO latch whenever
+			// capture gets expensive. Use the headless draw budget while unmapped.
+			ulOffset = ags_remote::wake_offset( ags_remote::g_Output.Remote(),
+				ulNewRollingDrawTime + ulRedZone, kStartingVBlankDrawTime + ulRedZone, ulRefreshInterval );
 
 			if ( vblank_debug && !bPreemptive )
 				VBlankDebugSpew( ulOffset, ulDrawTime, ulRedZone );

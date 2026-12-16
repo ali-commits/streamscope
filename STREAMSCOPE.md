@@ -229,6 +229,22 @@ ran at 60 in the window; the likely cause, not yet measured, is that a capture i
 delayed those events, so its wait came out of the game's next frame. Without `AGS_REMOTE` the
 capture order is unchanged.
 
+At fixed refresh, the hidden window uses a constant vblank lead (the initial draw budget plus
+the red zone). Otherwise the Wayland draw time includes the capture wait, so a slow capture can
+move the next FIFO latch earlier. Deferred captures and their vblank fallback use the scheduled
+wake time for the FPS limit. A late callback can no longer set a deadline that rejects the next
+on-time tick. Immediate captures and VRR still use the time of the decision.
+
+For a diagnostic run, set `AGS_REMOTE_TIMING_FILE` in Streamscope before local launch. It appends
+one line per remote capture attempt. Times are monotonic nanoseconds. Compare `target_ns` steps
+with the device period. `wake_ns` is zero outside fixed timer captures. `decision_ns` is sampled
+before the cadence check and `deadline_ns` is the next eligible time before the attempt. Zero
+means unavailable or unset. `ready` counts latched commits across windows, zero for fallback.
+`result=sent` means handed to the PipeWire thread. Skips distinguish `buffer` (no usable buffer),
+`focus`, `appid`, `fallback` (waiting for ready cadence), `deadline`, `unchanged` and `submit`.
+Use a separate `AGS_CAPTURE_TIMING_FILE` for commit, GPU and pre-queue timestamps. Both traces
+are off by default and file I/O can affect timing.
+
 Taking over stops the old node and makes the new one on the compositor thread, which composites
 nothing meanwhile (at most about 4 s; the `AGS_REMOTE seq` log line gives the time taken).
 
@@ -243,7 +259,7 @@ Lines on `events`, in the `AGS_EVENT_FD` format (one write each, at most 127 byt
 | `remote seq=<n> result=lost` | the PipeWire connection ended (or the host closed `events`, so not seen); the window is back |
 | `output-mode seq=...` | as on `AGS_EVENT_FD`, for `AGS_OUTPUT_MODE` with a sequence |
 
-Tests: `tests/test_ags_remote.cpp` (format and output ownership). The set and clear cycle against a
+Tests: `tests/test_ags_remote.cpp` (format, output ownership and fixed-refresh capture timing). The set and clear cycle against a
 live PipeWire consumer is not tested yet.
 
 ## Upstream candidates

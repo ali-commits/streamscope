@@ -3250,7 +3250,7 @@ static bool s_bAgsRemote = false;
 // the pass, after the game's frame callback and presentation feedback. Captured first, the wait
 // came out of the game's next frame and a 4K FIFO game fell to about 30 fps.
 static bool s_bAgsRemoteVBlankPass = false;
-static bool s_bAgsRemoteReadyPending = false;
+static unsigned s_uAgsRemoteReadyPending = 0;
 
 #if HAVE_PIPEWIRE
 static void pick_decoration_windows( focus_t *pFocus );
@@ -3330,8 +3330,27 @@ static bool ags_export_cursor( global_focus_t *pFocus, steamcompmgr_win_t *fit, 
 // File scope so an ended AGS_REMOTE can free it (paint_pipewire does not run again under on-demand).
 static struct pipewire_buffer *s_pPipewireBuffer = nullptr;
 
-static bool paint_pipewire(bool fromReady = false)
+static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned readyCount = 0)
 {
+	uint64_t decision = 0, deadline = 0;
+	auto finish = [&]( const char *result, bool sent = false ) {
+		if ( s_bAgsRemote )
+		{
+			static const char *path = getenv( "AGS_REMOTE_TIMING_FILE" );
+			if ( path && *path )
+			{
+				if ( FILE *file = fopen( path, "a" ) )
+				{
+					fprintf( file, "end_ns=%llu decision_ns=%llu wake_ns=%llu target_ns=%llu deadline_ns=%llu ready=%u result=%s\n",
+						(unsigned long long)get_time_in_nanos(), (unsigned long long)decision,
+						(unsigned long long)scheduledWake, (unsigned long long)g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank,
+						(unsigned long long)deadline, readyCount, result );
+					fclose( file );
+				}
+			}
+		}
+		return sent;
+	};
 
 	// If the stream stopped/changed, and the underlying pw_buffer was thus
 	// destroyed, then destroy this buffer and grab a new one.
@@ -3346,7 +3365,7 @@ static bool paint_pipewire(bool fromReady = false)
 		s_pPipewireBuffer = dequeue_pipewire_buffer();
 
 	if ( !s_pPipewireBuffer || !s_pPipewireBuffer->texture )
-		return false;
+		return finish( "buffer" );
 
 	const bool hdrCapture = s_pPipewireBuffer->video_info.format == SPA_VIDEO_FORMAT_P010_10LE;
 	struct FrameInfo_t frameInfo = {};
@@ -3405,11 +3424,11 @@ static bool paint_pipewire(bool fromReady = false)
 	}
 
 	if ( !pFocus->focusWindow )
-		return false;
+		return finish( "focus" );
 
 	const bool bAppIdMatches = !ulFocusAppId || pFocus->focusWindow->appID == ulFocusAppId;
 	if ( !bAppIdMatches )
-		return false;
+		return finish( "appid" );
 
 	if ( pFocus->cursor )
 	{
@@ -3442,7 +3461,8 @@ static bool paint_pipewire(bool fromReady = false)
 		s_bReadyCadence = false;
 		s_ulLastReadyExport = s_ulLastVisualState = 0;
 	}
-	const uint64_t captureNow = get_time_in_nanos();
+	decision = get_time_in_nanos();
+	const uint64_t captureNow = ags_remote::capture_clock( decision, scheduledWake );
 	uint64_t capturePeriod = 0;
 	if (ags_capture_on_ready())
 	{
@@ -3454,12 +3474,13 @@ static bool paint_pipewire(bool fromReady = false)
 		// One initial export lets a static subscriber display; the first ready
 		// frame then establishes the cadence phase, once per subscription.
 		if (fromReady && !s_bReadyCadence) s_ulNextCaptureDeadline = 0;
+		deadline = s_ulNextCaptureDeadline;
 		if (!fromReady && s_bReadyCadence && captureNow < s_ulLastReadyExport + 2 * capturePeriod)
-			return false;
+			return finish( "fallback" );
 		// A fixed deadline grid absorbs sub-millisecond vblank jitter. The
 		// deadline advances by one period per export, so no average-rate boost.
 		if (s_ulNextCaptureDeadline && captureNow + 1'000'000ull < s_ulNextCaptureDeadline)
-			return false;
+			return finish( "deadline" );
 	}
 
 	uint64_t ulFocusCommitId = window_last_done_commit_id( pFocus->focusWindow );
@@ -3494,7 +3515,7 @@ static bool paint_pipewire(bool fromReady = false)
 	     ulOverrideCommitId == s_ulLastOverrideCommitId &&
 	     ulUnderlayCommitId == s_ulLastUnderlayCommitId &&
 	     ulDecorationCommitId == s_ulLastDecorationCommitId && visualState == s_ulLastVisualState )
-		return false;
+		return finish( "unchanged" );
 
 
 	uint32_t uWidth = s_pPipewireBuffer->texture->width();
@@ -3601,9 +3622,9 @@ static bool paint_pipewire(bool fromReady = false)
 		if (capturePeriod)
 			s_ulNextCaptureDeadline = s_ulNextCaptureDeadline && s_ulNextCaptureDeadline + capturePeriod > captureNow
 			    ? s_ulNextCaptureDeadline + capturePeriod : captureNow + capturePeriod;
-		return true;
+		return finish( "sent", true );
 	}
-	return false;
+	return finish( "submit" );
 }
 #endif
 
@@ -8909,9 +8930,9 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
 	if (ags_capture_on_ready() && pipewire_is_streaming())
 	{
 		if ( s_bAgsRemoteVBlankPass )
-			s_bAgsRemoteReadyPending = true;
+			++s_uAgsRemoteReadyPending;
 		else
-			paint_pipewire(true);
+			paint_pipewire( true, 0, 1 );
 	}
 #endif
 	return gamescope::CommitQueue::SelectionResult::Ready;
@@ -11574,9 +11595,11 @@ steamcompmgr_main(int argc, char **argv)
 #if HAVE_PIPEWIRE
 		// AGS_REMOTE: the frame callbacks and presented events are out; capture before this pass paints.
 		s_bAgsRemoteVBlankPass = false;
-		const bool bAgsRemoteCaptured = std::exchange( s_bAgsRemoteReadyPending, false ) && pipewire_is_streaming();
-		if ( bAgsRemoteCaptured )
-			paint_pipewire( true );
+		const unsigned readyCount = std::exchange( s_uAgsRemoteReadyPending, 0u );
+		const uint64_t remoteWake = s_bAgsRemote && bIsVBlankFromTimer && !bVRR ? schedule.ulScheduledWakeupPoint : 0;
+		const bool bAgsRemoteAttempted = readyCount && pipewire_is_streaming();
+		if ( bAgsRemoteAttempted )
+			paint_pipewire( true, remoteWake, readyCount );
 #endif
 
 		//
@@ -11917,8 +11940,8 @@ steamcompmgr_main(int argc, char **argv)
 
 #if HAVE_PIPEWIRE
 		// Drive on vblank, not the timer: under VRR the timer starves (page flips re-arm it).
-		if ( !bAgsRemoteCaptured && vblank && pipewire_is_streaming() )
-			paint_pipewire();
+		if ( !bAgsRemoteAttempted && vblank && pipewire_is_streaming() )
+			paint_pipewire( false, remoteWake );
 		// Lost: the graph ended, or the host closed the events socket (it exited or dropped the remote).
 		if ( s_bAgsRemote && ( pipewire_lost() || ags_ready::remote_hung_up() ) )
 			ags_remote_end( root_ctx, "lost", true );

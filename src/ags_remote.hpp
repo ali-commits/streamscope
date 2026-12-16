@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -25,6 +27,18 @@
 // PipeWire connection is lost. Events are lines on the events socket (see STREAMSCOPE.md).
 namespace ags_remote
 {
+	inline uint64_t wake_offset( bool remote, uint64_t adaptive, uint64_t fixed, uint64_t interval )
+	{
+		return remote ? std::min( fixed, interval ) : adaptive;
+	}
+
+	// A deferred capture belongs to its fixed-refresh timer tick even if dispatch
+	// or the frame callbacks run late. Immediate and VRR captures have no such tick.
+	inline uint64_t capture_clock( uint64_t now, uint64_t scheduledWake )
+	{
+		return scheduledWake ? scheduledWake : now;
+	}
+
 	struct Request
 	{
 		uint32_t seq = 0;
@@ -213,7 +227,8 @@ namespace ags_remote
 		}
 
 	private:
-		bool m_bRemote = false;
+		// The vblank timer only needs ownership, never the saved window mode.
+		std::atomic<bool> m_bRemote{ false };
 		Mode m_Window;
 	};
 

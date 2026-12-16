@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "../src/ags_remote.hpp"
 
+#include "../src/Utils/VBlankSchedule.h"
+
 #include <cassert>
 #include <string>
 #include <string_view>
@@ -21,6 +23,36 @@ static bool remote_owns_output()
 
 int main()
 {
+	// A 2 ms increase in draw lead used to pull a fresh FIFO frame
+	// outside the 1 ms capture tolerance, despite consecutive targets.
+	{
+		constexpr uint64_t ms = 1'000'000, period = 1'000'000'000 / 60;
+		constexpr uint64_t lead = 4'650'000;
+		const gamescope::VBlankScheduleTime first{ 100 * ms, 100 * ms - lead, period };
+		auto next = [&]( bool remote ) {
+			return gamescope::VBlank::Next( {
+				.ulLastVBlank = first.ulTargetVBlank, .ulInterval = period,
+				.ulOffset = wake_offset( remote, lead + 2 * ms, lead, period ),
+				.ulNow = first.ulTargetVBlank + 2 * ms }, first );
+		};
+		const auto adaptive = next( false ), fixed = next( true );
+		assert( adaptive.ulTargetVBlank == fixed.ulTargetVBlank );
+		const uint64_t deadline = first.ulScheduledWakeupPoint + period;
+		assert( adaptive.ulScheduledWakeupPoint + ms < deadline );
+		assert( fixed.ulScheduledWakeupPoint == deadline );
+		assert( wake_offset( true, 0, lead, 4 * ms ) == 4 * ms );
+
+		// Late dispatch on the first tick must not delay the second.
+		// A half-rate cap still excludes the second tick.
+		const uint64_t late = first.ulScheduledWakeupPoint + 2 * ms;
+		assert( capture_clock( late, 0 ) == late );
+		const uint64_t start = capture_clock( late, first.ulScheduledWakeupPoint );
+		const uint64_t now = capture_clock( deadline, fixed.ulScheduledWakeupPoint );
+		assert( now + ms < late + period );
+		assert( now == start + period );
+		assert( now + ms < start + 2 * period );
+	}
+
 	// Clear: unset, empty or blank.
 	assert( parse( "" ).clear );
 	assert( parse( "  \n" ).clear );
