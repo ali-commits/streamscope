@@ -39,6 +39,21 @@ namespace ags_remote
 		return scheduledWake ? scheduledWake : now;
 	}
 
+	// One per connection. Both X11 and XDG queue the content buffer before scaling.
+	struct RenderSize
+	{
+		int width = 0, height = 0;
+
+		bool Update( int w, int h )
+		{
+			if ( w <= 0 || h <= 0 || ( w == 1 && h == 1 ) || ( w == width && h == height ) )
+				return false;
+			width = w;
+			height = h;
+			return true;
+		}
+	};
+
 	struct Request
 	{
 		uint32_t seq = 0;

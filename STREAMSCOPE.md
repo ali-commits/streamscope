@@ -253,13 +253,19 @@ Lines on `events`, in the `AGS_EVENT_FD` format (one write each, at most 127 byt
 | Line | When |
 | --- | --- |
 | `remote seq=<n> result=connected node=<id> width=<W> height=<H> refresh=<Hz>` | the node exists on `pipewire` |
+| `render seq=<n> width=<W> height=<H>` | after `connected` and whenever the focused game's committed buffer size changes, using the remote sequence |
 | `remote seq=<n> result=refused:<reason>` | `format` (bad value), `on-demand` (`AGS_CAPTURE_ON_DEMAND=1` not set), `events` (no connection, so not seen), `pipewire` (no node within 2 s) |
 | `remote seq=<n> result=replaced` | to the old socket, when a new value takes over |
 | `remote seq=<n> result=cleared` | the property was cleared, or a bad value ended a running remote |
 | `remote seq=<n> result=lost` | the PipeWire connection ended (or the host closed `events`, so not seen); the window is back |
 | `output-mode seq=...` | as on `AGS_EVENT_FD`, for `AGS_OUTPUT_MODE` with a sequence |
 
-Tests: `tests/test_ags_remote.cpp` (format, output ownership and fixed-refresh capture timing). The set and clear cycle against a
+The `render` dimensions are pixels before scaling. Wine Wayland uses the selected content surface's
+buffer and X11 uses the Xwayland window's buffer. If no completed buffer is available at connection,
+the first valid size is sent when available. Zero dimensions and 1x1 buffers are ignored without
+forgetting the last reported size. Each new connection gets its own initial report.
+
+Tests: `tests/test_ags_remote.cpp` (format, render size changes, output ownership and fixed-refresh capture timing). The set and clear cycle against a
 live PipeWire consumer is not tested yet.
 
 ## Upstream candidates

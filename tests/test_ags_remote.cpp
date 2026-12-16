@@ -23,6 +23,24 @@ static bool remote_owns_output()
 
 int main()
 {
+	{
+		RenderSize size;
+		assert( !size.Update( 0, 0 ) );
+		assert( !size.Update( 1, 1 ) );
+		assert( size.Update( 1920, 1080 ) );
+		assert( !size.Update( 1920, 1080 ) );
+		assert( !size.Update( 0, 1080 ) );
+		assert( !size.Update( 1920, 0 ) );
+		assert( !size.Update( 1, 1 ) );
+		assert( !size.Update( 1920, 1080 ) );
+		assert( size.Update( 1919, 1080 ) );
+		assert( size.width == 1919 && size.height == 1080 );
+		assert( size.Update( 1919, 1079 ) );
+		assert( size.Update( 1920, 1080 ) );
+		size = {}; // A replacement connection gets the current size again.
+		assert( size.Update( 1920, 1080 ) );
+	}
+
 	// A 2 ms increase in draw lead used to pull a fresh FIFO frame
 	// outside the 1 ms capture tolerance, despite consecutive targets.
 	{

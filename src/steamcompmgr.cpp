@@ -7555,6 +7555,23 @@ static inline float santitize_float( float f )
 // no capture buffer is in flight while the PipeWire state is torn down or rebuilt.
 static ags_remote::Request s_AgsRemote;
 
+static ags_remote::RenderSize s_AgsRenderSize;
+
+static void ags_remote_report_render()
+{
+	const auto *focus = GetCurrentFocus();
+	steamcompmgr_win_t *w = focus ? focus->focusWindow : nullptr;
+	if ( !w || w->IsAnyOverlay() )
+		return;
+
+	// XDG queues only the chosen content surface here. Other surfaces stay in treeSurfaces.
+	// For both XDG and Xwayland use the original buffer, before any upscaling.
+	const commit_t *commit = get_window_last_done_commit_peek( w );
+	if ( commit && commit->buf && s_AgsRenderSize.Update( commit->buf->width, commit->buf->height ) )
+		ags_ready::emit_remote( "render seq=%u width=%d height=%d\n",
+		                        s_AgsRemote.seq, s_AgsRenderSize.width, s_AgsRenderSize.height );
+}
+
 // Output globals; the caller holds ags_remote::g_OutputMutex.
 static void ags_remote_write_mode( const ags_remote::Mode &mode )
 {
@@ -7671,6 +7688,8 @@ static void ags_remote_begin( xwayland_ctx_t *ctx, const ags_remote::Request &re
 	ags_ready::emit_remote( "remote seq=%u result=connected node=%u width=%u height=%u refresh=%d\n",
 	                        request.seq, get_pipewire_stream_node_id(), g_nOutputWidth, g_nOutputHeight,
 	                        gamescope::ConvertmHzToHz( g_nOutputRefresh ) );
+	s_AgsRenderSize = {};
+	ags_remote_report_render();
 	xwm_log.infof( "AGS_REMOTE seq %u: output %ux%u refresh %d mHz game %dx%d, node %u, take-over %llu ms",
 	               request.seq, g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh, g_nNestedWidth, g_nNestedHeight,
 	               get_pipewire_stream_node_id(), (unsigned long long)ulTakeOverMs );
@@ -11943,8 +11962,13 @@ steamcompmgr_main(int argc, char **argv)
 		if ( !bAgsRemoteAttempted && vblank && pipewire_is_streaming() )
 			paint_pipewire( false, remoteWake );
 		// Lost: the graph ended, or the host closed the events socket (it exited or dropped the remote).
-		if ( s_bAgsRemote && ( pipewire_lost() || ags_ready::remote_hung_up() ) )
-			ags_remote_end( root_ctx, "lost", true );
+		if ( s_bAgsRemote )
+		{
+			if ( pipewire_lost() || ags_ready::remote_hung_up() )
+				ags_remote_end( root_ctx, "lost", true );
+			else
+				ags_remote_report_render();
+		}
 #endif
 
 		update_vrr_atoms(root_ctx, false, &flush_root);
