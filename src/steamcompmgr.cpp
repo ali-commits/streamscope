@@ -5995,7 +5995,8 @@ determine_and_apply_focus( global_focus_t *pFocus )
 				if ( win_surface(pFocus->keyboardFocusWindow) != nullptr )
 				{
 					wlserver_keyboardfocus( pFocus->keyboardFocusWindow->main_surface() );
-					focus_log.debugf( "Setting keyboard focus to: %s (%x)", pFocus->keyboardFocusWindow->debug_name(), pFocus->keyboardFocusWindow->id() );
+					focus_log.infof( "Keyboard focus: %s (0x%x) %s surface %p", pFocus->keyboardFocusWindow->debug_name(), pFocus->keyboardFocusWindow->id(),
+						pFocus->keyboardFocusWindow->type == steamcompmgr_win_type_t::XDG ? "xdg" : "x11", (void *)pFocus->keyboardFocusWindow->main_surface() );
 				}
 
 				wlserver_unlock();
@@ -7127,7 +7128,10 @@ handle_wl_surface_id(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, uint32_t surfac
 			keyboardFocusWindow = pCurrentFocus->focusWindow;
 
 		if ( w == keyboardFocusWindow )
+		{
 			wlserver_keyboardfocus( main_surface );
+			focus_log.infof( "Keyboard focus: %s (0x%x) x11 surface %p (late)", w->debug_name(), w->id(), (void *)main_surface );
+		}
 	}
 
 	// Pull the first buffer out of that window, if needed

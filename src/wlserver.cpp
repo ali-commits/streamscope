@@ -2238,6 +2238,23 @@ void gamescope_xwayland_server_t::update_output_info()
 	wlr_output_set_description(output, info->description);
 }
 
+// Wine hides a window by unmapping its toplevel or destroying the xdg role while the wl_surface
+// lives on. The seat would keep that surface focused and never send wl_keyboard.enter again when
+// it shows, so Wine never makes it the foreground window (pads ignored until a click). Drop the
+// focus like X11 drops it on unmap; the next focus pass enters and activates it again.
+static void wlserver_keyboard_forget( struct wlr_surface *surface )
+{
+	if ( !surface )
+		return;
+	if ( wlserver.kb_focus_surface == surface )
+		wlserver.kb_focus_surface = nullptr;
+	if ( wlserver.wlr.seat->keyboard_state.focused_surface == surface )
+	{
+		wl_log.infof( "Keyboard focus: left hidden surface %p", (void *)surface );
+		wlr_seat_keyboard_notify_clear_focus( wlserver.wlr.seat );
+	}
+}
+
 static void xdg_surface_map(struct wl_listener *listener, void *data) {
 	struct wlserver_xdg_surface_info* info =
 		wl_container_of(listener, info, map);
@@ -2259,6 +2276,7 @@ static void xdg_surface_unmap(struct wl_listener *listener, void *data) {
 	info->mapped = false;
 	// A remapped window picks its content again from its next commits.
 	xdg_set_content( info, nullptr );
+	wlserver_keyboard_forget( info->main_surface );
 	wlserver.xdg_dirty = true;
 }
 
@@ -2269,8 +2287,7 @@ static void waylandy_surface_destroy(struct wl_listener *listener, void *data) {
 	wlserver_wl_surface_info *wlserver_surface = nullptr;
 
 	if (info->main_surface) {
-		if (wlserver.kb_focus_surface == info->main_surface)
-			wlserver.kb_focus_surface = nullptr;
+		wlserver_keyboard_forget( info->main_surface );
 		if (wlserver.mouse_focus_surface == info->main_surface)
 			wlserver.mouse_focus_surface = nullptr;
 		wlserver_drag_anchor_forget( info->main_surface );
