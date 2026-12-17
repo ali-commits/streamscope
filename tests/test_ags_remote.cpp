@@ -24,6 +24,17 @@ static bool remote_owns_output()
 int main()
 {
 	{
+		// Only a remote drops the toplevel, only while hidden; wanted or no remote brings it back.
+		assert( toplevel_step( false, true, true ) == Toplevel::Drop );
+		assert( toplevel_step( true, true, true ) == Toplevel::Keep );
+		assert( toplevel_step( false, false, true ) == Toplevel::Keep );
+		assert( toplevel_step( true, false, true ) == Toplevel::Keep );
+		assert( toplevel_step( false, true, false ) == Toplevel::Keep );
+		assert( toplevel_step( true, true, false ) == Toplevel::Create );
+		assert( toplevel_step( false, false, false ) == Toplevel::Create );
+		assert( toplevel_step( true, false, false ) == Toplevel::Create );
+	}
+	{
 		RenderSize size;
 		assert( !size.Update( 0, 0 ) );
 		assert( !size.Update( 1, 1 ) );

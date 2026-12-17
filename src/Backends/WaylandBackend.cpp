@@ -241,6 +241,11 @@ namespace gamescope
                 LIBDECOR_WINDOW_STATE_TILED_LEFT | LIBDECOR_WINDOW_STATE_TILED_RIGHT | LIBDECOR_WINDOW_STATE_TILED_TOP | LIBDECOR_WINDOW_STATE_TILED_BOTTOM ) );
         }
         void Commit();
+        // The taskbar entry is the toplevel: drop it while a remote has the window hidden.
+        bool HasToplevel() const { return m_pFrame != nullptr; }
+        void DropToplevel();
+        void CreateToplevel();
+        void SetTitle( const std::string &szTitle );
 
         wl_surface *GetSurface() const { return m_pSurface; }
         libdecor_frame *GetFrame() const { return m_pFrame; }
@@ -329,6 +334,7 @@ namespace gamescope
         wp_fractional_scale_v1 *m_pFractionalScale = nullptr;
         wl_subsurface *m_pSubsurface = nullptr;
         libdecor_frame *m_pFrame = nullptr;
+        std::string m_szTitle = ags_identity::title();
         libdecor_window_state m_eWindowState = LIBDECOR_WINDOW_STATE_NONE;
         std::vector<wl_output *> m_pOutputs;
         bool m_bNeedsDecorCommit = false;
@@ -592,6 +598,8 @@ namespace gamescope
         // One backing plane plus every layer steamcompmgr can hand us.
         CWaylandPlane m_Planes[k_nMaxLayers + 1];
         bool m_bVisible = true;
+        std::shared_ptr<std::vector<uint32_t>> m_pIcon;
+        void UpdateToplevel();
         std::atomic<bool> m_bDesiredFullscreenState = { false };
         // AGS_STREAMSCOPE_FOLLOW_WINDOW: the X window size to show windowed, none for fullscreen.
         std::optional<ags_follow::Size> m_oFollowSize;
@@ -1270,7 +1278,7 @@ namespace gamescope
         if ( !m_bVisible )
             g_bFullscreen = false;
 
-        if ( m_bDesiredFullscreenState != g_bFullscreen && m_bVisible )
+        if ( m_bDesiredFullscreenState != g_bFullscreen && m_bVisible && m_Planes[0].HasToplevel() )
         {
             if ( m_bDesiredFullscreenState )
                 libdecor_frame_set_fullscreen( m_Planes[0].GetFrame(), nullptr );
@@ -1310,6 +1318,7 @@ namespace gamescope
         if ( m_pBackend->PresentsToOtherGpu() )
             return PresentCrossGpu( pFrameInfo );
 
+        UpdateToplevel();
         UpdateFullscreenState();
 
         bool bNeedsFullComposite = false;
@@ -1413,6 +1422,7 @@ namespace gamescope
 
         for ( int i = int( std::size( m_Planes ) ) - 1; i >= 0; i-- )
             m_Planes[i].Commit();
+        UpdateToplevel();
 
         wl_display_flush( m_pBackend->GetDisplay() );
 
@@ -1722,6 +1732,7 @@ namespace gamescope
 
         for ( int i = int( std::size( m_Planes ) ) - 1; i >= 0; i-- )
             m_Planes[i].Commit();
+        UpdateToplevel();
 
         wl_display_flush( m_pBackend->GetDisplay() );
     }
@@ -1731,6 +1742,7 @@ namespace gamescope
         const uint64_t ulStart = get_time_in_nanos();
         const ags_cross_gpu::Switches &sw = ags_cross_gpu::switches();
 
+        UpdateToplevel();
         if ( !InitCrossGpu() )
         {
             xdg_log.errorf( "Cross-GPU present could not start" );
@@ -2034,6 +2046,26 @@ namespace gamescope
         // TODO: Do more tracking across multiple connectors, and activity here if we ever want to use this.
         m_pBackend->SetRelativeMouseMode( m_Planes[0].GetSurface(), bRelative );
     }
+    void CWaylandConnector::UpdateToplevel()
+    {
+        bool bRemote;
+        {
+            std::lock_guard lock( ags_remote::g_OutputMutex );
+            bRemote = ags_remote::g_Output.Remote();
+        }
+        switch ( ags_remote::toplevel_step( m_bVisible, bRemote, m_Planes[0].HasToplevel() ) )
+        {
+            case ags_remote::Toplevel::Drop:
+                m_Planes[0].DropToplevel();
+                break;
+            case ags_remote::Toplevel::Create:
+                m_Planes[0].CreateToplevel();
+                SetIcon( m_pIcon );
+                break;
+            case ags_remote::Toplevel::Keep:
+                break;
+        }
+    }
     void CWaylandConnector::SetVisible( bool bVisible )
     {
         if ( m_bVisible == bVisible )
@@ -2077,11 +2109,12 @@ namespace gamescope
         std::string szTitle = pAppTitle ? *pAppTitle : ags_identity::title();
         if ( g_bGrabbed )
             szTitle += " (grabbed)";
-        libdecor_frame_set_title( m_Planes[0].GetFrame(), szTitle.c_str() );
+        m_Planes[0].SetTitle( szTitle );
     }
     void CWaylandConnector::SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels )
     {
-        if ( !m_pBackend->GetToplevelIconManager() )
+        m_pIcon = uIconPixels;
+        if ( !m_pBackend->GetToplevelIconManager() || !m_Planes[0].HasToplevel() )
             return;
 
         if ( uIconPixels && uIconPixels->size() >= 3 )
@@ -2236,10 +2269,7 @@ namespace gamescope
         if ( !pParent )
         {
 			wl_proxy_set_tag( (wl_proxy *)m_pSurface, &GAMESCOPE_toplevel_tag );
-            m_pFrame = libdecor_decorate( m_pBackend->GetLibDecor(), m_pSurface, &s_LibDecorFrameInterface, this );
-            libdecor_frame_set_title( m_pFrame, ags_identity::title().c_str() );
-            libdecor_frame_set_app_id( m_pFrame, ags_identity::app_id().c_str() );
-            libdecor_frame_map( m_pFrame );
+            CreateToplevel();
         }
         else
         {
@@ -2466,7 +2496,7 @@ namespace gamescope
 
     void CWaylandPlane::Commit()
     {
-        if ( m_bNeedsDecorCommit )
+        if ( m_bNeedsDecorCommit && m_pFrame )
         {
             CommitLibDecor( nullptr );
             m_bNeedsDecorCommit = false;
@@ -2475,13 +2505,47 @@ namespace gamescope
         wl_surface_commit( m_pSurface );
 
         // Unmapping resets the toplevel, so restore it before the next initial commit.
-        if ( m_bToplevelStateReset )
+        if ( m_bToplevelStateReset && m_pFrame )
         {
             libdecor_frame_set_app_id( m_pFrame, ags_identity::app_id().c_str() );
             // libdecor skips a title it already sent.
             xdg_toplevel_set_title( GetXdgToplevel(), libdecor_frame_get_title( m_pFrame ) );
             m_bToplevelStateReset = false;
         }
+    }
+
+    void CWaylandPlane::CreateToplevel()
+    {
+        m_pFrame = libdecor_decorate( m_pBackend->GetLibDecor(), m_pSurface, &s_LibDecorFrameInterface, this );
+        libdecor_frame_set_title( m_pFrame, m_szTitle.c_str() );
+        libdecor_frame_set_app_id( m_pFrame, ags_identity::app_id().c_str() );
+        libdecor_frame_map( m_pFrame );
+        libdecor_frame_set_visibility( m_pFrame, !g_bBorderlessOutputWindow );
+        // The new toplevel maps with its first configure; no buffer until then.
+        m_bUnmappedAwaitingConfigure = true;
+        m_bHasAttachedBuffer = false;
+        m_bToplevelStateReset = false;
+        wl_surface_commit( m_pSurface );
+    }
+
+    void CWaylandPlane::DropToplevel()
+    {
+        if ( !m_pFrame )
+            return;
+        // The surface already holds a null buffer; destroying the xdg objects removes the entry.
+        libdecor_frame_unref( m_pFrame );
+        m_pFrame = nullptr;
+        m_eWindowState = LIBDECOR_WINDOW_STATE_NONE;
+        m_bNeedsDecorCommit = false;
+        m_bUnmappedAwaitingConfigure = false;
+        m_bToplevelStateReset = false;
+    }
+
+    void CWaylandPlane::SetTitle( const std::string &szTitle )
+    {
+        m_szTitle = szTitle;
+        if ( m_pFrame )
+            libdecor_frame_set_title( m_pFrame, m_szTitle.c_str() );
     }
 
     xdg_toplevel *CWaylandPlane::GetXdgToplevel() const

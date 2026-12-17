@@ -212,6 +212,12 @@ changes are only remembered, and `AGS_OUTPUT_MODE` keeps working (its `output-mo
 to `events`). The same value again does nothing; a new value moves the capture to the new graph and
 socket and keeps the window hidden.
 
+While the window is hidden by a remote, the Wayland backend also destroys the window's
+`xdg_toplevel` and `xdg_surface` (libdecor frame; the `wl_surface` stays), because an unmapped
+toplevel still has a taskbar entry on KDE Plasma. Hidden without a remote (no focused game) keeps
+the toplevel as before. The window comes back with a new toplevel of the same app id, the last
+title and the last icon, mapped by its first configure, and the remembered window size applies.
+
 Clear (`xprop -root -remove AGS_REMOTE`, or an empty value): the node is dropped, the window's
 last configured size and refresh and the game size from before are applied again, and the window
 shows.

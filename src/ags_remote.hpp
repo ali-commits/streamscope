@@ -39,6 +39,18 @@ namespace ags_remote
 		return scheduledWake ? scheduledWake : now;
 	}
 
+	// The Wayland window's xdg_toplevel while hidden. An unmapped toplevel still has a taskbar entry
+	// on KDE, so a remote destroys it (the surface stays) and makes it again, with the same app id,
+	// title and icon, when the window is wanted. Hidden without a remote keeps the toplevel.
+	enum class Toplevel { Keep, Drop, Create };
+
+	inline Toplevel toplevel_step( bool visible, bool remote, bool exists )
+	{
+		if ( exists )
+			return !visible && remote ? Toplevel::Drop : Toplevel::Keep;
+		return visible || !remote ? Toplevel::Create : Toplevel::Keep;
+	}
+
 	// One per connection. Both X11 and XDG queue the content buffer before scaling.
 	struct RenderSize
 	{
