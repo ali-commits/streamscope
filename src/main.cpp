@@ -18,6 +18,7 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 
+#include <execinfo.h>
 #include <getopt.h>
 #include <signal.h>
 #include <unistd.h>
@@ -717,6 +718,24 @@ char **g_argv;
 
 extern char **environ;
 
+// AGS: MyGS's host runs with a hard core limit of 0 (it guards Steam credentials), so a crash
+// leaves no core dump. Print the crashing thread and its stack to stderr (streamscope.log).
+static void ags_crash_handler( int nSignal )
+{
+	char szName[16] = {};
+	pthread_getname_np( pthread_self(), szName, sizeof( szName ) );
+	const char szHead[] = "streamscope: fatal signal ";
+	const char szSignal[] = { char( '0' + nSignal / 10 % 10 ), char( '0' + nSignal % 10 ), ' ', 'i', 'n', ' ' };
+	(void) !write( STDERR_FILENO, szHead, sizeof( szHead ) - 1 );
+	(void) !write( STDERR_FILENO, szSignal, sizeof( szSignal ) );
+	(void) !write( STDERR_FILENO, szName, strlen( szName ) );
+	(void) !write( STDERR_FILENO, "\n", 1 );
+	void *pFrames[ 64 ];
+	backtrace_symbols_fd( pFrames, backtrace( pFrames, 64 ), STDERR_FILENO );
+	signal( nSignal, SIG_DFL );
+	raise( nSignal );
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--ags-probe-hdr10") == 0) {
@@ -914,6 +933,14 @@ int main(int argc, char **argv)
 #endif
 
 	gamescope::Process::RaiseFdLimit();
+
+	{
+		// backtrace() loads libgcc on its first call, which must not happen in the handler.
+		void *pFrame = nullptr;
+		backtrace( &pFrame, 1 );
+		for ( int nSignal : { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT } )
+			signal( nSignal, ags_crash_handler );
+	}
 
 	if ( gpuvis_trace_init() != -1 )
 	{
