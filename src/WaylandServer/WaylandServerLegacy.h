@@ -72,6 +72,8 @@ struct wlserver_wl_surface_info
 	std::vector<wlserver_presentation_feedback_ref> pending_presentation_feedbacks;
 
 	std::vector<struct wl_resource *> gamescope_swapchains;
+	// AGS: creation serial of the newest gamescope_swapchain; oCurrentPresentMode is per commit.
+	uint64_t ulSwapchainSerial = 0;
 	gamescope::PresentTiming present_timing;
 
 	uint64_t last_refresh_cycle = 0;

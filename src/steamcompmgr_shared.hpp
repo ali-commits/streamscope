@@ -142,6 +142,9 @@ struct steamcompmgr_xdg_win_t
 	std::unordered_map<struct wlr_surface *, XdgTreeSurface_t> treeSurfaces;
 	bool bPaintTree = false;
 	size_t uPaintedSurfaces = 0;
+	// Commits of the other surfaces that change the painted tree; capture compares it as it
+	// compares the content's commit id.
+	uint64_t ulTreeCommits = 0;
 };
 
 struct Rect

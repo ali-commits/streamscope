@@ -26,9 +26,14 @@ int main()
 	// No overflow at large sizes.
 	assert(takes_content({ 70000, 70000 }, true, { 65000, 70000 }));
 	// The game's swapchain wins over a same-size or larger overlay, and keeps the content.
-	assert(takes_content({ 1920, 1080, true }, true, { 1920, 1080 }));
-	assert(takes_content({ 1280, 720, true }, true, { 1920, 1080 }));
-	assert(!takes_content({ 2560, 1440 }, true, { 1920, 1080, true }));
+	assert(takes_content({ 1920, 1080, 1 }, true, { 1920, 1080 }));
+	assert(takes_content({ 1280, 720, 1 }, true, { 1920, 1080 }));
+	assert(!takes_content({ 2560, 1440 }, true, { 1920, 1080, 1 }));
+	// A second client surface with a newer swapchain takes the content from the first while
+	// that one stays attached; the older one never takes it back, whatever the sizes.
+	assert(takes_content({ 1920, 1080, 2 }, true, { 1920, 1080, 1 }));
+	assert(!takes_content({ 1920, 1080, 1 }, true, { 1920, 1080, 2 }));
+	assert(!takes_content({ 2560, 1440, 1 }, true, { 1920, 1080, 2 }));
 
 	// Fullscreen and maximized fill the nested size, a normal window picks its own.
 	assert((toplevel_size(true, 1920, 1080) == Size{ 1920, 1080 }));

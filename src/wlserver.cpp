@@ -378,7 +378,8 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 		auto candidate = []( struct wlr_surface *pSurface ) -> ags_wine_wayland::Candidate
 		{
 			wlserver_wl_surface_info *pInfo = get_wl_surface_info( pSurface );
-			return { pSurface->current.width, pSurface->current.height, pInfo && pInfo->oCurrentPresentMode.has_value() };
+			// Not oCurrentPresentMode: PrepareCommit has already cleared it for this commit.
+			return { pSurface->current.width, pSurface->current.height, pInfo && !pInfo->gamescope_swapchains.empty() ? pInfo->ulSwapchainSerial : 0 };
 		};
 		struct wlr_surface *pContent = pOwner->override_surface;
 		// An unmapped toplevel shows nothing, so its subsurfaces cannot take the content back.
@@ -1358,6 +1359,8 @@ static void create_gamescope_swapchain( struct wl_client *client, struct wl_reso
 	s_PresentTimingRoutes.emplace( gamescope_swapchain_resource,
 		std::make_shared<gamescope::PresentTimingRoute>( gamescope::PresentTimingRoute{ .resource = gamescope_swapchain_resource, .timing_events = timing_events } ) );
 	wl_surface_info->gamescope_swapchains.emplace_back( gamescope_swapchain_resource );
+	static uint64_t s_ulSwapchainSerial = 0;
+	wl_surface_info->ulSwapchainSerial = ++s_ulSwapchainSerial;
 	// Resend the cycle on the next vblank so the new resource learns it.
 	wl_surface_info->last_refresh_cycle = 0;
 	wl_surface_info->last_refresh_interval = 0;

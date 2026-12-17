@@ -19,14 +19,17 @@ namespace ags_wine_wayland
 		return !( bXwaylandClient && ( std::strcmp( pInterface, "wp_viewporter" ) == 0 || std::strcmp( pInterface, "wl_subcompositor" ) == 0 ) );
 	}
 
-	// Which subsurface of a toplevel is its content: one with a gamescope swapchain (the game's
-	// Vulkan frames) before one without (Wine's GDI and dmabuf overlays), then the largest. An
-	// equal one does not take over, so two such surfaces cannot flip the content every frame.
+	// Which subsurface of a toplevel is its content: one with a live gamescope swapchain (the
+	// game's Vulkan frames) before one without (Wine's GDI and dmabuf overlays); of two with one,
+	// the newer swapchain (Wine makes a client surface per swapchain and may keep the old one
+	// attached); else the largest. An equal one does not take over and an older swapchain never
+	// takes it back, so two surfaces cannot flip the content every frame.
 	struct Candidate
 	{
 		int32_t nWidth = 0;
 		int32_t nHeight = 0;
-		bool bSwapchain = false;
+		// Creation serial of the surface's live swapchain, 0 for none; a newer one is larger.
+		uint64_t ulSwapchain = 0;
 	};
 	inline bool takes_content( Candidate surface, bool bHasContent, Candidate content )
 	{
@@ -34,8 +37,10 @@ namespace ags_wine_wayland
 			return false;
 		if ( !bHasContent )
 			return true;
-		if ( surface.bSwapchain != content.bSwapchain )
-			return surface.bSwapchain;
+		if ( !surface.ulSwapchain != !content.ulSwapchain )
+			return surface.ulSwapchain != 0;
+		if ( surface.ulSwapchain )
+			return surface.ulSwapchain > content.ulSwapchain;
 		return int64_t( surface.nWidth ) * surface.nHeight > int64_t( content.nWidth ) * content.nHeight;
 	}
 

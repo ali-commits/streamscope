@@ -3503,6 +3503,10 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 	uint64_t visualState = pFocus->focusWindow->seq;
 	auto appendVisual = [&](uint64_t value) { visualState = visualState * 31 + value; };
 	appendVisual(pFocus->focusWindow->opacity);
+	// A native window painted as a tree shows its other surfaces' frames too (a game presenting
+	// to a client surface that is not the content, a GDI launcher over its content).
+	if (pFocus->focusWindow->type == steamcompmgr_win_type_t::XDG)
+		appendVisual(pFocus->focusWindow->xdg().ulTreeCommits);
 	if (pFocus->overlayWindow) {
 		appendVisual(pFocus->overlayWindow->seq);
 		appendVisual(window_last_done_commit_id(pFocus->overlayWindow));
@@ -5613,6 +5617,11 @@ steamcompmgr_xdg_get_possible_focus_windows()
 		{
 			continue;
 		}
+
+		// AGS: like an X11 window, an unmapped toplevel shows nothing and must not hold the
+		// focus: the newest native window always sorts first.
+		if ( !win->xdg().surface.mapped )
+			continue;
 
 		windows.emplace_back( win.get() );
 	}
@@ -9691,7 +9700,10 @@ static void update_xdg_tree_surface( steamcompmgr_win_t *w, ResListEntry_t &entr
 		w->receivedDoneCommit = true;
 	// A fullscreen game's hidden surfaces do not cost it a repaint.
 	if ( bNew || w->xdg().bPaintTree )
+	{
 		hasRepaint = true;
+		w->xdg().ulTreeCommits++;
+	}
 }
 
 void check_new_xdg_res()

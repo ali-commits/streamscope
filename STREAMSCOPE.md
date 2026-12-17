@@ -139,8 +139,10 @@ GTK or SDL3 children pick Wayland; set it only for Wine-Wayland launches; `XDG_S
 stays `x11` and nothing else changes; any other value is ignored), or `GAMESCOPE_WAYLAND_DISPLAY` copied into
 the game's environment.
 
-- A toplevel's content is the subsurface with a gamescope swapchain (the game's Vulkan frames),
-  else the largest one it has committed while mapped (logged as `Content surface of window`).
+- A toplevel's content is the subsurface with a live gamescope swapchain (the game's Vulkan
+  frames), and of two such the newer swapchain (Wine makes a client surface per swapchain and
+  can keep the old one attached), else the largest one it has committed while mapped (logged as
+  `Content surface of window`).
   A surface is content of one window only; it stops being content when Wine detaches it
   (destroys its `wl_subsurface`). Its frames are the window's frames: paced, scaled, scanned out and captured
   like an X11 game's.
@@ -162,6 +164,9 @@ the game's environment.
   the window's next paint. With more surfaces than free layers (8, less the window's place and
   3 kept for cursor and overlays) the content and the largest stay; the log says how many fit.
 - Every surface of the tree gets the window's frame callbacks.
+- Capture exports a new frame when a surface of a window painted as a tree commits, not only
+  when its content does, so the stream shows what the window shows.
+- An unmapped toplevel is never the focus; among mapped ones the newest is, as before.
 - A shm buffer is imported at every commit (Wine reuses its GDI buffers; a memoized copy
   showed the first picture forever). Dmabufs keep their memoized texture.
 - A toplevel that asks for fullscreen or maximized is configured at the size of the `wl_output`
