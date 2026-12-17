@@ -7613,10 +7613,15 @@ static void ags_remote_end( xwayland_ctx_t *ctx, const char *result, bool bDelet
 		ags_ready::emit_remote( "remote seq=%u result=%s\n", s_AgsRemote.seq, result );
 	ags_ready::close_remote();
 	// Remotes run only under on-demand: no session node to make again.
-	if ( stop_pipewire() && s_pPipewireBuffer && s_pPipewireBuffer->IsStale() )
+	if ( stop_pipewire() )
 	{
-		pipewire_destroy_buffer( s_pPipewireBuffer );
-		s_pPipewireBuffer = nullptr;
+		if ( s_pPipewireBuffer && s_pPipewireBuffer->IsStale() )
+		{
+			pipewire_destroy_buffer( s_pPipewireBuffer );
+			s_pPipewireBuffer = nullptr;
+		}
+		// The NV12 path's mappable RGB10 pool would otherwise live until the next output remake.
+		vulkan_free_capture_textures();
 	}
 
 	ags_remote::Mode window;

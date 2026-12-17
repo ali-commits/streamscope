@@ -4080,6 +4080,12 @@ gamescope::Rc<CVulkanTexture> vulkan_acquire_capture_texture(uint32_t width, uin
 	return texture;
 }
 
+void vulkan_free_capture_textures()
+{
+	for (auto& pCaptureTexture : g_output.pCaptureTextures)
+		pCaptureTexture = nullptr;
+}
+
 // XRGB2101010 storage images are an optional Vulkan feature that NVIDIA hardware
 // doesn't support, and imageStore lands in XBGR order there, swapping R/B.
 uint32_t vulkan_get_rgb10_capture_format( void )
