@@ -67,3 +67,6 @@ test('ags_wine_wayland', ags_wine_wayland_test)
 
 ags_remote_test = executable('ags_remote_test', 'test_ags_remote.cpp')
 test('ags_remote', ags_remote_test)
+
+ags_pipewire_thread_test = executable('ags_pipewire_thread_test', 'test_ags_pipewire_thread.cpp')
+test('ags_pipewire_thread', ags_pipewire_thread_test, args: [files('../src/pipewire.cpp')])

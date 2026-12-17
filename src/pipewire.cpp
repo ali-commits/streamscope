@@ -210,8 +210,14 @@ static std::vector<const struct spa_pod *> build_format_params(struct spa_pod_bu
 	return params;
 }
 
+// PipeWire thread only. pw_stream_dequeue_buffer on the compositor thread raced this thread
+// freeing the buffers when a consumer left or the format changed: the compositor then painted
+// into a destroyed capture image (a crash in the Vulkan driver).
 static void request_buffer(struct pipewire_state *state)
 {
+	if (!state->streaming || out_buffer.load() != nullptr)
+		return;
+
 	struct pw_buffer *pw_buffer = pw_stream_dequeue_buffer(state->stream);
 	if (!pw_buffer) {
 		pwr_log.errorf("warning: out of buffers");
@@ -221,10 +227,9 @@ static void request_buffer(struct pipewire_state *state)
 	struct pipewire_buffer *buffer = (struct pipewire_buffer *) pw_buffer->user_data;
 	buffer->copying = true;
 
-	// Past this exchange, the PipeWire thread shares the buffer with the
+	// Past this store, the PipeWire thread shares the buffer with the
 	// steamcompmgr thread
-	struct pipewire_buffer *old = out_buffer.exchange(buffer);
-	assert(old == nullptr);
+	out_buffer.store(buffer);
 }
 
 static void copy_buffer(struct pipewire_state *state, struct pipewire_buffer *buffer)
@@ -382,6 +387,9 @@ static void dispatch_nudge(struct pipewire_state *state, int fd)
 			destroy_buffer(buffer);
 		}
 	}
+
+	// The next frame's buffer waits for the compositor.
+	request_buffer(state);
 }
 
 static void stream_handle_state_changed(void *data, enum pw_stream_state old_stream_state, enum pw_stream_state stream_state, const char *error)
@@ -404,6 +412,7 @@ static void stream_handle_state_changed(void *data, enum pw_stream_state old_str
 			break;
 		state->capture_generation.fetch_add(1);
 		state->streaming = true;
+		request_buffer(state);
 		break;
 	case PW_STREAM_STATE_ERROR:
 	case PW_STREAM_STATE_UNCONNECTED:
@@ -766,8 +775,9 @@ static void run_pipewire(struct pipewire_state *state)
 	}
 
 	pwr_log.infof("exiting");
+	// Nothing hands out buffers any more.
+	state->streaming = false;
 	if (state->owner_destroys) {
-		state->streaming = false;
 		if (!s_bStopRequested)
 			s_bLost = true;
 	} else {
@@ -946,13 +956,13 @@ bool pipewire_is_streaming()
 	return state->streaming;
 }
 
+// Compositor thread: takes what the PipeWire thread dequeued, never touches the stream.
 struct pipewire_buffer *dequeue_pipewire_buffer(void)
 {
-	struct pipewire_state *state = &pipewire_state;
-	if (state->streaming) {
-		request_buffer(state);
-	}
-	return out_buffer.exchange(nullptr);
+	struct pipewire_buffer *buffer = out_buffer.exchange(nullptr);
+	if (buffer == nullptr && pipewire_is_streaming())
+		nudge_pipewire();
+	return buffer;
 }
 
 void push_pipewire_buffer(struct pipewire_buffer *buffer)
