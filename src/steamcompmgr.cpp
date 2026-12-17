@@ -2337,9 +2337,9 @@ bool MouseCursor::getTexture()
 		}
 		else
 		{
-			for (int i = 0; i < std::min( image->height, (int)surfaceHeight ); i++)
+			for (int i = 0; i < std::min( (int)image->height, (int)surfaceHeight ); i++)
 			{
-				for (int j = 0; j < std::min( image->width, (int)surfaceWidth ); j++)
+				for (int j = 0; j < std::min( (int)image->width, (int)surfaceWidth ); j++)
 				{
 					cursorBuffer[i * surfaceWidth + j] = image->pixels[i * image->width + j];
 				}
