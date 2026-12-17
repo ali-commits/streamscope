@@ -2320,9 +2320,10 @@ bool MouseCursor::getTexture()
 									 (unsigned char *)resizeBuffer.data(), nDesiredWidth, nDesiredHeight, 0,
 									 4, 3, STBIR_FLAG_ALPHA_PREMULTIPLIED );
 
-			for (int i = 0; i < nDesiredHeight; i++)
+			// A client's cursor can be larger than the backend's cursor surface: never write past it.
+			for (int i = 0; i < std::min( nDesiredHeight, (int)surfaceHeight ); i++)
 			{
-				for (int j = 0; j < nDesiredWidth; j++)
+				for (int j = 0; j < std::min( nDesiredWidth, (int)surfaceWidth ); j++)
 				{
 					cursorBuffer[i * surfaceWidth + j] = resizeBuffer[i * nDesiredWidth + j];
 				}
@@ -2336,9 +2337,9 @@ bool MouseCursor::getTexture()
 		}
 		else
 		{
-			for (int i = 0; i < image->height; i++)
+			for (int i = 0; i < std::min( image->height, (int)surfaceHeight ); i++)
 			{
-				for (int j = 0; j < image->width; j++)
+				for (int j = 0; j < std::min( image->width, (int)surfaceWidth ); j++)
 				{
 					cursorBuffer[i * surfaceWidth + j] = image->pixels[i * image->width + j];
 				}
@@ -2365,6 +2366,9 @@ bool MouseCursor::getTexture()
 
 	m_agsPixels.clear();
 	m_agsWidth = m_agsHeight = 0;
+	// The content read below comes out of cursorBuffer, which is only the surface's size.
+	nContentWidth = std::min( nContentWidth, (int)surfaceWidth );
+	nContentHeight = std::min( nContentHeight, (int)surfaceHeight );
 	if ( !bNoCursor && nContentWidth <= ags_cursor::k_nMaxSide && nContentHeight <= ags_cursor::k_nMaxSide )
 	{
 		m_agsWidth = nContentWidth;
