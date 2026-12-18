@@ -276,6 +276,10 @@ namespace gamescope
         // fullscreen). Called every frame. Returns false when the backend cannot follow.
         virtual bool SetFollowWindow( uint32_t uWidth, uint32_t uHeight ) { return false; }
 
+        // AGS_STREAMSCOPE=1: the picture is composed at this size (the game's drawn shape, or the
+        // screen); a floating host window takes its shape. Returns false when the backend cannot follow.
+        virtual bool SetFollowContent( uint32_t uWidth, uint32_t uHeight ) { return false; }
+
         virtual bool ShouldPaintCursor() { return false; }
     };
 

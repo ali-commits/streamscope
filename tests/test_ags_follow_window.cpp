@@ -58,4 +58,36 @@ int main()
 	// The game asks for fullscreen on a small window: fullscreen at once.
 	assert(f.update(Window{1024, 700, true}, W, H, 2200 * ms));
 	assert(!f.current);
+	// Content follow: the shape check, the host window size and the hold.
+	assert(same_shape({2560, 1080}, {2560, 1080}));
+	assert(same_shape({2550, 1080}, {2560, 1080}));
+	assert(!same_shape({1920, 1080}, {2560, 1080}));
+	assert(same_shape({3840, 2160}, {1920, 1080}));
+	assert((window_for({1920, 1080}, 1080, 2560, 1080) == Size{1920, 1080}));
+	assert((window_for({2560, 1080}, 1080, 0, 0) == Size{2560, 1080}));
+	// Too wide for the desktop: shrunk to its width, the shape kept.
+	assert((window_for({3200, 1080}, 1080, 2560, 1440) == Size{2560, 864}));
+	// Portrait on a short desktop.
+	assert((window_for({1080, 1920}, 1600, 2560, 1080) == Size{607, 1080}));
+	assert((window_for({0, 0}, 1080, 0, 0) == Size{0, 0}));
+
+	const Size screen{2560, 1080};
+	ContentFollower c;
+	assert(!c.update(Size{2560, 1080}, screen, 0));
+	assert((c.current == screen));
+	// Slime Rancher 2: starts at the screen size, then draws its saved 1920x1080.
+	assert(!c.update(Size{1920, 1080}, screen, 100 * ms));
+	assert(!c.update(Size{1, 1}, screen, 200 * ms));
+	assert(!c.update(Size{1920, 1080}, screen, 399 * ms));
+	assert(!c.update(std::nullopt, screen, 400 * ms));
+	assert(!c.update(Size{1920, 1080}, screen, 500 * ms));
+	assert(c.update(Size{1920, 1080}, screen, 800 * ms));
+	assert((c.current == Size{1920, 1080}));
+	assert(!c.update(Size{1920, 1080}, screen, 900 * ms));
+	// A brief flash back to the screen shape does not switch; a held one does.
+	assert(!c.update(Size{2560, 1080}, screen, 1000 * ms));
+	assert(!c.update(Size{1920, 1080}, screen, 1200 * ms));
+	assert(!c.update(Size{2560, 1080}, screen, 1300 * ms));
+	assert(c.update(Size{2556, 1080}, screen, 1600 * ms));
+	assert((c.current == screen));
 }

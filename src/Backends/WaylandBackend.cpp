@@ -251,6 +251,9 @@ namespace gamescope
         libdecor_frame *GetFrame() const { return m_pFrame; }
         xdg_toplevel *GetXdgToplevel() const;
 
+        // The largest desktop output the window is on (physical pixels), 0x0 when unknown. Any thread.
+        std::pair<uint32_t, uint32_t> OutputSize() const { uint64_t ul = m_ulOutputSize; return { uint32_t( ul >> 32 ), uint32_t( ul ) }; }
+
         std::optional<WaylandPlaneState> GetCurrentState() { std::unique_lock lock( m_PlaneStateLock ); return m_oCurrentPlaneState; }
 
         // Cross-GPU explicit sync: sent with the next buffer attach only (the protocol
@@ -337,6 +340,7 @@ namespace gamescope
         std::string m_szTitle = ags_identity::title();
         libdecor_window_state m_eWindowState = LIBDECOR_WINDOW_STATE_NONE;
         std::vector<wl_output *> m_pOutputs;
+        std::atomic<uint64_t> m_ulOutputSize = { 0 };
         bool m_bNeedsDecorCommit = false;
         bool m_bUnmappedAwaitingConfigure = false;
         bool m_bToplevelStateReset = false;
@@ -439,6 +443,9 @@ namespace gamescope
     {
         int32_t nRefresh = 60;
         int32_t nScale = 1;
+        // The current mode, physical pixels.
+        int32_t nWidth = 0;
+        int32_t nHeight = 0;
     };
 
 
@@ -512,6 +519,11 @@ namespace gamescope
         virtual void SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels ) override;
         virtual void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection ) override;
         virtual bool SetFollowWindow( uint32_t uWidth, uint32_t uHeight ) override;
+        virtual bool SetFollowContent( uint32_t uWidth, uint32_t uHeight ) override;
+
+        // AGS_STREAMSCOPE=1: the floating window size of the followed picture's shape for a host
+        // window of this size, if one is followed. Any thread.
+        std::optional<std::pair<uint32_t, uint32_t>> FollowContentSize( uint32_t uWidth, uint32_t uHeight ) const;
 
         // The physical host window size that shows the followed X window 1:1, if it is windowed. Main thread.
         std::optional<std::pair<uint32_t, uint32_t>> FollowPhysicalSize( uint32_t uScale ) const;
@@ -603,6 +615,8 @@ namespace gamescope
         std::atomic<bool> m_bDesiredFullscreenState = { false };
         // AGS_STREAMSCOPE_FOLLOW_WINDOW: the X window size to show windowed, none for fullscreen.
         std::optional<ags_follow::Size> m_oFollowSize;
+        // AGS_STREAMSCOPE=1: the shape of the picture (packed width << 32 | height), 0 when not set.
+        std::atomic<uint64_t> m_ulFollowContent = { 0 };
 
         bool m_bHostCompositorIsCurrentlyVRR = false;
     };
@@ -2104,6 +2118,40 @@ namespace gamescope
         return true;
     }
 
+    std::optional<std::pair<uint32_t, uint32_t>> CWaylandConnector::FollowContentSize( uint32_t uWidth, uint32_t uHeight ) const
+    {
+        const uint64_t ul = m_ulFollowContent;
+        if ( !ul )
+            return std::nullopt;
+        auto [uMaxWidth, uMaxHeight] = m_Planes[0].OutputSize();
+        // The offered height kept, as SetFollowContent does, so an offered size never shrinks the window.
+        const ags_follow::Size size = ags_follow::window_for( { uint32_t( ul >> 32 ), uint32_t( ul ) }, uHeight, uMaxWidth, uMaxHeight );
+        if ( !size.width )
+            return std::nullopt;
+        return std::pair{ size.width, size.height };
+    }
+
+    bool CWaylandConnector::SetFollowContent( uint32_t uWidth, uint32_t uHeight )
+    {
+        m_ulFollowContent = ( uint64_t( uWidth ) << 32 ) | uHeight;
+
+        // A floating window keeps its height and takes the picture's shape, within the desktop
+        // output. Fullscreen, maximized and tiled windows keep their size, the picture fitted inside;
+        // FollowContentSize shapes the window when it floats again.
+        if ( g_bFullscreen || !m_bVisible || !m_Planes[0].IsFloating() || m_oFollowSize )
+            return true;
+        auto [uMaxWidth, uMaxHeight] = m_Planes[0].OutputSize();
+        const ags_follow::Size size = ags_follow::window_for( { uWidth, uHeight }, g_nOutputHeight, uMaxWidth, uMaxHeight );
+        if ( size.width && ( size.width != g_nOutputWidth || size.height != g_nOutputHeight ) )
+        {
+            xdg_log.debugf( "AGS follow: window %ux%u -> %ux%u", g_nOutputWidth, g_nOutputHeight, size.width, size.height );
+            ags_remote::SetWindowSize( g_nOutputWidth, g_nOutputHeight, size.width, size.height );
+            m_Planes[0].RequestDecorCommit();
+            force_repaint();
+        }
+        return true;
+    }
+
     void CWaylandConnector::SetTitle( std::shared_ptr<std::string> pAppTitle )
     {
         std::string szTitle = pAppTitle ? *pAppTitle : ags_identity::title();
@@ -2601,6 +2649,7 @@ namespace gamescope
             return;
 
         int32_t nLargestRefreshRateMhz = 0;
+        uint64_t ulOutputSize = 0;
         for ( wl_output *pOutput : m_pOutputs )
         {
             WaylandOutputInfo *pOutputInfo = m_pBackend->GetOutputInfo( pOutput );
@@ -2608,7 +2657,11 @@ namespace gamescope
                 continue;
 
             nLargestRefreshRateMhz = std::max( nLargestRefreshRateMhz, pOutputInfo->nRefresh );
+            const uint64_t ulSize = ( uint64_t( uint32_t( pOutputInfo->nWidth ) ) << 32 ) | uint32_t( pOutputInfo->nHeight );
+            if ( uint64_t( uint32_t( pOutputInfo->nWidth ) ) * uint32_t( pOutputInfo->nHeight ) > uint64_t( ulOutputSize >> 32 ) * uint32_t( ulOutputSize ) )
+                ulOutputSize = ulSize;
         }
+        m_ulOutputSize = ulOutputSize;
 
         if ( nLargestRefreshRateMhz && nLargestRefreshRateMhz != g_nOutputRefresh )
         {
@@ -2664,6 +2717,11 @@ namespace gamescope
             {
                 uWidth  = oSize->first;
                 uHeight = oSize->second;
+            }
+            else if ( auto oContent = m_pConnector->FollowContentSize( uWidth, uHeight ) )
+            {
+                uWidth  = oContent->first;
+                uHeight = oContent->second;
             }
         }
         // AGS_REMOTE owns the output: the window's size is kept for when it ends.
@@ -3689,6 +3747,11 @@ namespace gamescope
     void CWaylandBackend::Wayland_Output_Mode( wl_output *pOutput, uint32_t uFlags, int32_t nWidth, int32_t nHeight, int32_t nRefresh )
     {
         m_pOutputs[ pOutput ].nRefresh = nRefresh;
+        if ( uFlags & WL_OUTPUT_MODE_CURRENT )
+        {
+            m_pOutputs[ pOutput ].nWidth = nWidth;
+            m_pOutputs[ pOutput ].nHeight = nHeight;
+        }
     }
     void CWaylandBackend::Wayland_Output_Done( wl_output *pOutput )
     {

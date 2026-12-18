@@ -1971,6 +1971,8 @@ window_is_fullscreen( steamcompmgr_win_t *w )
 
 // AGS_STREAMSCOPE_FOLLOW_WINDOW: the host window is the focused window's own size, shown 1:1.
 static bool g_bAgsFollowOneToOne = false;
+// Nested local play: the size the picture is composed at, the game's drawn shape (0x0: the screen).
+static ags_follow::Size g_agsFollowPicture{ 0, 0 };
 
 void calc_scale_factor_scaler(GamescopeUpscaleScaler eScaler, float &out_scale_x, float &out_scale_y, float sourceWidth, float sourceHeight)
 {
@@ -1980,12 +1982,16 @@ void calc_scale_factor_scaler(GamescopeUpscaleScaler eScaler, float &out_scale_x
 		return;
 	}
 
-	float XOutputRatio = currentOutputWidth / (float)g_nNestedWidth;
-	float YOutputRatio = currentOutputHeight / (float)g_nNestedHeight;
+	// Composing at the game's drawn size fills the output with it; the pointer maps through the same scale.
+	const float flScreenWidth = g_agsFollowPicture.width ? g_agsFollowPicture.width : g_nNestedWidth;
+	const float flScreenHeight = g_agsFollowPicture.height ? g_agsFollowPicture.height : g_nNestedHeight;
+
+	float XOutputRatio = currentOutputWidth / flScreenWidth;
+	float YOutputRatio = currentOutputHeight / flScreenHeight;
 	float outputScaleRatio = std::min(XOutputRatio, YOutputRatio);
 
-	float XRatio = (float)g_nNestedWidth / sourceWidth;
-	float YRatio = (float)g_nNestedHeight / sourceHeight;
+	float XRatio = flScreenWidth / sourceWidth;
+	float YRatio = flScreenHeight / sourceHeight;
 
 	if (eScaler == GamescopeUpscaleScaler::STRETCH)
 	{
@@ -11863,6 +11869,32 @@ steamcompmgr_main(int argc, char **argv)
 				{
 					const ags_follow::Size size = s_follower.current.value_or( ags_follow::Size{ 0, 0 } );
 					g_bAgsFollowOneToOne = pPaintFocus->GetNestedHints()->SetFollowWindow( size.width, size.height ) && s_follower.current;
+				}
+			}
+
+			if ( ags_follow::content_enabled() && pPaintFocus->GetNestedHints() )
+			{
+				static ags_follow::ContentFollower s_content;
+				std::optional<ags_follow::Size> oContent;
+				if ( steamcompmgr_win_t *w = pPaintFocus->focusWindow )
+				{
+					// What paint_window draws: a native window's content alone, else the whole window.
+					if ( w->type == steamcompmgr_win_type_t::XDG && !w->xdg().bPaintTree )
+						oContent = ags_follow::Size{ uint32_t( std::max( w->xdg().surface.nContentWidth.load(), 0 ) ), uint32_t( std::max( w->xdg().surface.nContentHeight.load(), 0 ) ) };
+					else
+						oContent = ags_follow::Size{ uint32_t( std::max( w->GetGeometry().nWidth, 0 ) ), uint32_t( std::max( w->GetGeometry().nHeight, 0 ) ) };
+				}
+				const ags_follow::Size screen{ uint32_t( g_nNestedWidth ), uint32_t( g_nNestedHeight ) };
+				if ( s_content.update( oContent, screen, get_time_in_nanos() ) )
+				{
+					const bool bFollow = !( s_content.current == screen );
+					if ( pPaintFocus->GetNestedHints()->SetFollowContent( s_content.current.width, s_content.current.height ) )
+					{
+						g_agsFollowPicture = bFollow ? s_content.current : ags_follow::Size{ 0, 0 };
+						xwm_log.infof( "AGS follow: game draws %ux%u, screen %ux%u -> picture %ux%u",
+							oContent->width, oContent->height, screen.width, screen.height, s_content.current.width, s_content.current.height );
+						hasRepaint = true;
+					}
 				}
 			}
 
