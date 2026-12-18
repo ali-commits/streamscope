@@ -79,3 +79,7 @@ test('ags_pipewire_thread', ags_pipewire_thread_test, args: [files('../src/pipew
 
 ags_fullscreen_output_test = executable('ags_fullscreen_output_test', 'test_ags_fullscreen_output.cpp')
 test('ags_fullscreen_output', ags_fullscreen_output_test)
+
+ags_highlight_test = executable('ags_highlight_test', 'test_ags_highlight.cpp',
+  '../src/ags_highlight.cpp', dependencies: [dependency('yyjson')])
+test('ags_highlight', ags_highlight_test)
