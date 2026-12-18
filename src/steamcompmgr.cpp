@@ -3366,10 +3366,11 @@ paint_override_underlays( global_focus_t *pFocus, steamcompmgr_win_t *scaleW, st
 
 // AGS_REMOTE is set: the window is hidden and the picture goes to a remote device. Compositor thread.
 static bool s_bAgsRemote = false;
-// Ready frames latched by handle_done_commit this pass. One capture runs after the done-commit
-// loops, outside their lock, after the game's frame callback and presentation feedback: captured
-// first, the wait came out of the game's next frame and a 4K FIFO game fell to about 30 fps.
-static unsigned s_uAgsReadyPending = 0;
+// AGS_REMOTE: a ready frame latched in a vblank pass (every FIFO frame) is captured at the end of
+// the pass, after the game's frame callback and presentation feedback. Captured first, the wait
+// came out of the game's next frame and a 4K FIFO game fell to about 30 fps.
+static bool s_bAgsRemoteVBlankPass = false;
+static unsigned s_uAgsRemoteReadyPending = 0;
 
 #if HAVE_PIPEWIRE
 static void pick_decoration_windows( focus_t *pFocus );
@@ -9074,9 +9075,14 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
 	w->commit_queue.erase( w->commit_queue.begin(), selected );
 	w->receivedDoneCommit = true;
 #if HAVE_PIPEWIRE
-	// Never paint here: this runs under listCommitsDoneLock, before other windows' commits are taken.
+	// Captured as soon as the frame is ready (the done-commit loops run without their lock).
 	if (ags_capture_on_ready() && pipewire_is_streaming())
-		++s_uAgsReadyPending;
+	{
+		if ( s_bAgsRemoteVBlankPass )
+			++s_uAgsRemoteReadyPending;
+		else
+			paint_pipewire( true, 0, 1 );
+	}
 #endif
 	return gamescope::CommitQueue::SelectionResult::Ready;
 }
@@ -9084,7 +9090,14 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
 // TODO: Merge these two functions.
 void handle_done_commits_xwayland( xwayland_ctx_t *ctx, bool vblank, uint64_t vblank_idx )
 {
-	std::lock_guard<std::mutex> lock( ctx->doneCommits->listCommitsDoneLock );
+	// Taken out under the lock and handled without it: a ready frame's capture (handle_done_commit)
+	// and the commits it frees never run under listCommitsDoneLock, which the image waiters take.
+	static std::vector< CommitDoneEntry_t > entries;
+	entries.clear();
+	{
+		std::lock_guard<std::mutex> lock( ctx->doneCommits->listCommitsDoneLock );
+		entries.swap( ctx->doneCommits->listCommitsDone );
+	}
 
 	// commits that were not ready to be presented based on their display timing.
 	static std::vector< CommitDoneEntry_t > commits_before_their_time;
@@ -9099,7 +9112,7 @@ void handle_done_commits_xwayland( xwayland_ctx_t *ctx, bool vblank, uint64_t vb
 	uint64_t now = get_time_in_nanos();
 
 	// very fast loop yes
-	for ( auto& entry : ctx->doneCommits->listCommitsDone )
+	for ( auto& entry : entries )
 	{
 		steamcompmgr_win_t *entry_win = nullptr;
 		for ( steamcompmgr_win_t *w = ctx->list; w; w = w->xwayland().next )
@@ -9130,12 +9143,21 @@ void handle_done_commits_xwayland( xwayland_ctx_t *ctx, bool vblank, uint64_t vb
 			fifo_win_seqs.insert(entry.winSeq);
 	}
 
-	ctx->doneCommits->listCommitsDone.swap( commits_before_their_time );
+	// Kept ahead of the commits that became done meanwhile.
+	std::lock_guard<std::mutex> lock( ctx->doneCommits->listCommitsDoneLock );
+	ctx->doneCommits->listCommitsDone.insert( ctx->doneCommits->listCommitsDone.begin(), commits_before_their_time.begin(), commits_before_their_time.end() );
 }
 
 void handle_done_commits_xdg( bool vblank, uint64_t vblank_idx )
 {
-	std::lock_guard<std::mutex> lock( g_steamcompmgr_xdg_done_commits->listCommitsDoneLock );
+	// Taken out under the lock and handled without it: a ready frame's capture (handle_done_commit)
+	// and the commits it frees never run under listCommitsDoneLock, which the image waiters take.
+	static std::vector< CommitDoneEntry_t > entries;
+	entries.clear();
+	{
+		std::lock_guard<std::mutex> lock( g_steamcompmgr_xdg_done_commits->listCommitsDoneLock );
+		entries.swap( g_steamcompmgr_xdg_done_commits->listCommitsDone );
+	}
 
 	// commits that were not ready to be presented based on their display timing.
 	static std::vector< CommitDoneEntry_t > commits_before_their_time;
@@ -9150,7 +9172,7 @@ void handle_done_commits_xdg( bool vblank, uint64_t vblank_idx )
 	uint64_t now = get_time_in_nanos();
 
 	// very fast loop yes
-	for ( auto& entry : g_steamcompmgr_xdg_done_commits->listCommitsDone )
+	for ( auto& entry : entries )
 	{
 		steamcompmgr_win_t *entry_win = nullptr;
 		for (const auto& xdg_win : g_steamcompmgr_xdg_wins)
@@ -9181,7 +9203,9 @@ void handle_done_commits_xdg( bool vblank, uint64_t vblank_idx )
 			fifo_win_seqs.insert(entry.winSeq);
 	}
 
-	g_steamcompmgr_xdg_done_commits->listCommitsDone.swap( commits_before_their_time );
+	// Kept ahead of the commits that became done meanwhile.
+	std::lock_guard<std::mutex> lock( g_steamcompmgr_xdg_done_commits->listCommitsDoneLock );
+	g_steamcompmgr_xdg_done_commits->listCommitsDone.insert( g_steamcompmgr_xdg_done_commits->listCommitsDone.begin(), commits_before_their_time.begin(), commits_before_their_time.end() );
 }
 
 gamescope::ConVar<bool> cv_mangoapp_use_output_timing{ "mangoapp_use_output_timing", true };
@@ -11382,6 +11406,8 @@ steamcompmgr_main(int argc, char **argv)
 		if ( bVRR )
 			vblank = vblank || bVRRCanFlip;
 
+		s_bAgsRemoteVBlankPass = s_bAgsRemote && vblank;
+
 		bool flush_root = false;
 
 		if ( inputCounter != lastPublishedInputCounter )
@@ -11795,15 +11821,13 @@ steamcompmgr_main(int argc, char **argv)
 		}
 
 #if HAVE_PIPEWIRE
-		// The frame callbacks and presented events are out; capture the pass's new frames once,
-		// before this pass paints.
-		const unsigned readyCount = std::exchange( s_uAgsReadyPending, 0u );
+		// AGS_REMOTE: the frame callbacks and presented events are out; capture before this pass paints.
+		s_bAgsRemoteVBlankPass = false;
+		const unsigned readyCount = std::exchange( s_uAgsRemoteReadyPending, 0u );
 		const uint64_t remoteWake = s_bAgsRemote && bIsVBlankFromTimer && !bVRR ? schedule.ulScheduledWakeupPoint : 0;
-		const bool bReadyCaptured = readyCount && pipewire_is_streaming();
-		if ( bReadyCaptured )
+		const bool bAgsRemoteAttempted = readyCount && pipewire_is_streaming();
+		if ( bAgsRemoteAttempted )
 			paint_pipewire( true, remoteWake, readyCount );
-		// AGS_REMOTE skips the vblank fallback after a ready capture; local capture keeps it.
-		const bool bAgsRemoteAttempted = s_bAgsRemote && bReadyCaptured;
 #endif
 
 		//
