@@ -74,6 +74,8 @@ struct wlserver_wl_surface_info
 	std::vector<struct wl_resource *> gamescope_swapchains;
 	// AGS: creation serial of the newest gamescope_swapchain; oCurrentPresentMode is per commit.
 	uint64_t ulSwapchainSerial = 0;
+	// AGS: the candidate last logged as refused content, so each refusal is logged once.
+	uint64_t ulLoggedRefusal = 0;
 	gamescope::PresentTiming present_timing;
 
 	uint64_t last_refresh_cycle = 0;

@@ -4115,6 +4115,30 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 		ags_ready::first_frame(w->seq, get_time_in_nanos());
 	}
 
+	if ( ags_ready::fd >= 0 && pConnector && w->ags_first_frame && !w->IsAnyOverlay() )
+	{
+		static uint64_t s_ulSizeWindow = 0;
+		static int32_t s_nSizeWidth = 0, s_nSizeHeight = 0;
+		int32_t nWidth = 0, nHeight = 0;
+		if ( w->type == steamcompmgr_win_type_t::XDG )
+		{
+			nWidth = w->xdg().surface.nContentWidth;
+			nHeight = w->xdg().surface.nContentHeight;
+		}
+		else if ( w->type == steamcompmgr_win_type_t::XWAYLAND )
+		{
+			nWidth = w->xwayland().a.width;
+			nHeight = w->xwayland().a.height;
+		}
+		if ( nWidth > 0 && nHeight > 0 && ( w->seq != s_ulSizeWindow || nWidth != s_nSizeWidth || nHeight != s_nSizeHeight ) )
+		{
+			s_ulSizeWindow = w->seq;
+			s_nSizeWidth = nWidth;
+			s_nSizeHeight = nHeight;
+			ags_ready::window_size( w->seq, nWidth, nHeight );
+		}
+	}
+
 	// A torn frame can be replaced before the next vblank pass reports it.
 	commit_t *pTornCommit = async && pConnector ? pFocus->HeldCommits[ HELD_COMMIT_BASE ].get() : nullptr;
 	if ( pTornCommit && pTornCommit->present_timing.serial )

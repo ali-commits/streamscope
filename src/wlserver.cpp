@@ -1,6 +1,7 @@
 #include "ags_identity.hpp"
 #include "ags_ready.hpp"
 #include "ags_wine_wayland.hpp"
+#include <cinttypes>
 #include <xkbcommon/xkbcommon-keysyms.h>
 #define _GNU_SOURCE 1
 
@@ -268,6 +269,7 @@ static void xdg_content_destroyed( struct wl_listener *listener, void *data )
 	wlserver_xdg_surface_info *info = wl_container_of( listener, info, content_destroy );
 	xdg_content_remove_listener( info );
 	info->override_surface = nullptr;
+	wl_log.infof( "Window %u: its content subsurface was destroyed", info->win ? info->win->xdg().id : 0 );
 }
 
 // Only the wlserver thread changes the content, so the listener always follows override_surface.
@@ -392,6 +394,23 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 			wlserver_forget_content_surface( wlr_surface );
 			xdg_set_content( pOwner, wlr_surface );
 			pContent = wlr_surface;
+		}
+
+		else if ( pContent != wlr_surface )
+		{
+			// Each refused candidate once: a game drawing to a refused surface shows as a black stream.
+			wlserver_wl_surface_info *pInfo = get_wl_surface_info( wlr_surface );
+			auto refused = candidate( wlr_surface );
+			uint64_t ulKey = ( uint64_t( uint32_t( refused.nWidth ) ) << 48 ) ^ ( uint64_t( uint32_t( refused.nHeight ) ) << 32 ) ^ refused.ulSwapchain ^ 1;
+			if ( pInfo && pInfo->ulLoggedRefusal != ulKey )
+			{
+				pInfo->ulLoggedRefusal = ulKey;
+				auto content = pContent ? candidate( pContent ) : ags_wine_wayland::Candidate{};
+				wl_log.infof( "Window %u: subsurface %p %dx%d swapchain %" PRIu64 " is not the content (%p %dx%d swapchain %" PRIu64 ", toplevel %s)",
+					pOwner->win ? pOwner->win->xdg().id : 0, (void *)wlr_surface, refused.nWidth, refused.nHeight, refused.ulSwapchain,
+					(void *)pContent, content.nWidth, content.nHeight, content.ulSwapchain,
+					wlr_surface_get_root_surface( wlr_surface )->mapped ? "mapped" : "unmapped" );
+			}
 		}
 
 		if ( pContent == wlr_surface )

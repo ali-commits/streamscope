@@ -145,6 +145,14 @@ namespace ags_ready
 		emit("focus window=%llu\n", static_cast<unsigned long long>(window));
 	}
 
+	// The size the game's window draws at, in its own coordinates: a native window's content
+	// surface, an X window's geometry. The host compares it with the game screen it set.
+	inline void window_size(uint64_t window, int32_t width, int32_t height)
+	{
+		emit("window-size window=%llu width=%d height=%d\n",
+		     static_cast<unsigned long long>(window), int(width), int(height));
+	}
+
 	inline void first_frame(uint64_t window, uint64_t time)
 	{
 		emit("first-frame window=%llu t=%llu\n",
