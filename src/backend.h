@@ -294,6 +294,10 @@ namespace gamescope
         virtual ~IBackendPlane() = default;
     };
 
+#if AGS_TEST_HOOKS
+    void AgsLogHeldReleasePoints();
+#endif
+    class CBaseBackendFb;
     class CBaseBackendFb : public IBackendFb
     {
     public:

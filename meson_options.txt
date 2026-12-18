@@ -10,3 +10,4 @@ option('enable_openvr_support',      type : 'boolean', value : true, description
 option('enable_tests',               type : 'boolean', value : true, description: 'Build unit tests')
 option('enable_zenity',              type : 'boolean', value : true, description: 'Build with zenity support in the WSI layers error handling')
 option('benchmark', type: 'feature', description: 'Benchmark tools')
+option('ags_test_hooks', type : 'boolean', value : false, description: 'AGS: test and diagnostic hooks and logging (decision 0223); off for release builds')
