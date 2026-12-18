@@ -5247,3 +5247,11 @@ uint32_t vulkan_cross_gpu_copy_format()
 	vulkan_ensure_output_images();
 	return g_output.uCrossGpuCopyFormat;
 }
+
+// AGS: the proprietary NVIDIA driver waits in vkDestroySwapchainKHR on a Wine Wayland surface with
+// explicit sync and never returns when a game recreates its swapchain at start (a game started
+// from a phone streamed one frame). Without the syncobj global it syncs itself, at no measured cost.
+bool vulkan_device_is_nvidia()
+{
+	return g_device.vendorID() == 0x10de;
+}
