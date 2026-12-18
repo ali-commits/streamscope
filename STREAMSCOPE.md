@@ -16,9 +16,28 @@ below each start at Valve's Gamescope 3.17.0 (e6674a98118ca7b098b98a3874b8f195ae
 | `ags/cross-gpu` | Wayland backend on a host compositor that renders on another GPU: copy engine, explicit sync, per-second log (see Cross-GPU presentation); starts at `ags/main`, includes the `ags/prime-present` prototype |
 | `ags/wine-wayland` | Native Wayland clients, chiefly Wine's Wayland driver (see Native Wayland clients); starts at `ags/cross-gpu` |
 | `ags/game-identity` | Name the window and process after the game AGS runs (see Game identity); starts at `ags/main` |
+| `ags/launcher-highlight` | Draw the launcher selection on the display and in PipeWire capture. Starts at `48399902` |
 
 The integration branch is `ags/main`. Its source integration commit
 `0852177a9af81a45545ae0c25f629ede2ee9ee79` has the same tree as Valve 3.17.0 with the former AGS patch applied.
+
+## Launcher highlight
+
+Set `AGS_STREAMSCOPE_HIGHLIGHT_SOCKET` to a Unix stream socket path in a private
+directory. Streamscope listens there. A new client replaces the previous one.
+Send one JSON object per line, up to 64 KiB and 32 boxes.
+
+```json
+{"version":1,"window":{"title":"Launcher","width":800,"height":450},"boxes":[{"kind":"target","x":78,"y":158,"width":304,"height":58}]}
+```
+
+Coordinates start at the outer window's top left. Streamscope scales all kinds
+to the painted window, including a held frame during a focus gap. The title is
+informational. Invalid lines leave the selection unchanged. An empty array or
+disconnect clears it. Use an all-layers screenshot to include the outline.
+
+The build uses yyjson and Cairo. `tests/test_ags_highlight.cpp` covers the socket,
+parser, mapping and outline pixels.
 
 ## Game identity
 
