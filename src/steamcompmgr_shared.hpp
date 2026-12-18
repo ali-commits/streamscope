@@ -131,6 +131,8 @@ struct XdgTreeSurface_t
 	bool bImported = false;
 	std::vector<PooledImage_t> images;
 	size_t uNextImage = 0;
+	// The newest copy painted, shown while a newer buffer's client fence is not yet signalled.
+	gamescope::Rc<CVulkanTexture> pShown;
 };
 
 struct steamcompmgr_xdg_win_t

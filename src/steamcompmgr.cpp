@@ -3121,6 +3121,27 @@ static gamescope::Rc<CVulkanTexture> xdg_tree_surface_texture( XdgTreeSurface_t 
 		return pCommit->vulkanTex;
 	}
 
+	// A client that never signals must not freeze the compositor: wait a bounded time, then show
+	// the previous copy (or nothing) this frame and try again on the next.
+	if ( oWait->pTimelineSemaphore )
+	{
+		constexpr uint64_t k_ulClientFenceWaitNs = 2'000'000;
+		const VkSemaphoreWaitInfo waitInfo =
+		{
+			.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+			.semaphoreCount = 1,
+			.pSemaphores = &oWait->pTimelineSemaphore->pVkSemaphore,
+			.pValues = &oWait->ulPoint,
+		};
+		if ( g_device.vk.WaitSemaphores( g_device.device(), &waitInfo, k_ulClientFenceWaitNs ) != VK_SUCCESS )
+		{
+			xwm_log.debugf( "Native surface buffer not ready: its last copy stays" );
+			surface.bImported = false;
+			hasRepaint = true;
+			return surface.pShown;
+		}
+	}
+
 	std::unique_ptr<CVulkanCmdBuffer> pCmdBuffer = g_device.commandBuffer();
 	if ( oWait->pTimelineSemaphore )
 		pCmdBuffer->AddDependency( oWait->pTimelineSemaphore, oWait->ulPoint );
@@ -3135,10 +3156,11 @@ static gamescope::Rc<CVulkanTexture> xdg_tree_surface_texture( XdgTreeSurface_t 
 	pCmdBuffer->copyImageRegions( pBuffer, pImage->pTexture, std::span<const VkImageCopy>( &region, 1 ) );
 	if ( surface.pReleasePoint )
 		pCmdBuffer->AddReleasePoint( std::move( surface.pReleasePoint ) );
-	// shortcut: waits on the CPU for the client fence and the copy; hand the copy's timeline point to the layer if a client's late fence stalls painting.
+	// shortcut: waits on the CPU for the copy (the client fence is signalled by now); hand the copy's timeline point to the layer if the copy shows in frame times.
 	vulkan_wait( g_device.submit( std::move( pCmdBuffer ) ), true );
 
 	pCommit->vulkanTex = pImage->pTexture;
+	surface.pShown = pCommit->vulkanTex;
 	return pCommit->vulkanTex;
 }
 
