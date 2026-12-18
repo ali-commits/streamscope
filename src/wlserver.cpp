@@ -93,6 +93,7 @@ static LogScope wl_log("wlserver");
 using namespace std::literals;
 
 extern gamescope::ConVar<bool> cv_drm_debug_disable_explicit_sync;
+bool vulkan_device_is_nvidia();
 
 //#define GAMESCOPE_SWAPCHAIN_DEBUG
 
@@ -396,6 +397,7 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 			pContent = wlr_surface;
 		}
 
+#if AGS_TEST_HOOKS
 		else if ( pContent != wlr_surface )
 		{
 			// Each refused candidate once: a game drawing to a refused surface shows as a black stream.
@@ -412,6 +414,7 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 					wlr_surface_get_root_surface( wlr_surface )->mapped ? "mapped" : "unmapped" );
 			}
 		}
+#endif
 
 		if ( pContent == wlr_surface )
 		{
@@ -1163,6 +1166,16 @@ static void gamescope_swapchain_destroy_co( struct wl_resource *resource )
 			wl_log.infof( "gamescope_swapchain_destroy_co swapchain: %p GOT X11 SURFACE", resource );
 #endif
 			x11_surface->xwayland_server->destroy_content_override( x11_surface, wl_surface_info->wlr );
+		}
+		else if ( wl_surface_info->wlr )
+		{
+			// AGS: a native (Wine Wayland) swapchain is going away. NVIDIA waits in
+			// vkDestroySwapchainKHR for every image's release point, the one on screen included,
+			// so its held frames go back now; the window shows its next frame when one comes.
+			ResListEntry_t entry{};
+			entry.surf = wl_surface_info->wlr;
+			entry.root = wlr_surface_get_root_surface( wl_surface_info->wlr );
+			wlserver_xdg_commit( std::move( entry ) );
 		}
 	}
 }
@@ -2775,10 +2788,14 @@ bool wlserver_init( void ) {
 	// Someday, he will be purged.
 	wlr_drm_create(wlserver.display, wlserver.wlr.renderer);
 
-	if ( GetBackend()->SupportsExplicitSync() )
+	if ( GetBackend()->SupportsExplicitSync() && !vulkan_device_is_nvidia() )
 	{
 		create_explicit_sync();
 		wl_log.infof( "Using explicit sync when available" );
+	}
+	else if ( GetBackend()->SupportsExplicitSync() )
+	{
+		wl_log.infof( "Explicit sync off: NVIDIA's driver can stall a game's swapchain recreation with it" );
 	}
 
 	wlserver.relative_pointer_manager = wlr_relative_pointer_manager_v1_create(wlserver.display);

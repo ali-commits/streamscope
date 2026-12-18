@@ -9739,6 +9739,23 @@ void check_new_xdg_res()
 	std::vector<ResListEntry_t> tmp_queue = wlserver_xdg_commit_queue();
 	for ( auto &entry : tmp_queue )
 	{
+		if ( !entry.buf )
+		{
+			// A destroyed swapchain's surface (wlserver): its frames go back to the client.
+			for ( const auto &xdg_win : g_steamcompmgr_xdg_wins )
+			{
+				if ( xdg_win->xdg().surface.main_surface != entry.root && xdg_win->xdg().surface.main_surface != entry.surf )
+					continue;
+				size_t uDropped = std::erase_if( xdg_win->commit_queue, [&]( const gamescope::Rc<commit_t> &commit ) { return commit->surf == entry.surf; } );
+				uDropped += xdg_win->xdg().treeSurfaces.erase( entry.surf );
+				if ( uDropped )
+				{
+					xwm_log.infof( "Window %u: a destroyed swapchain's %zu frame(s) went back to the game", xdg_win->xdg().id, uDropped );
+					hasRepaint = true;
+				}
+			}
+			continue;
+		}
 		steamcompmgr_win_t *w = nullptr;
 		for ( const auto &xdg_win : g_steamcompmgr_xdg_wins )
 		{
@@ -9769,6 +9786,25 @@ void check_new_xdg_res()
 		w->xdg().treeSurfaces.erase( entry.surf );
 		update_wayland_res( g_steamcompmgr_xdg_done_commits, w, entry );
 	}
+#if AGS_TEST_HOOKS
+	// Every 2 s: what still holds client release points (a held one can stall the client).
+	static uint64_t s_ulNextReport = 0;
+	const uint64_t ulNow = get_time_in_nanos();
+	if ( ulNow >= s_ulNextReport )
+	{
+		s_ulNextReport = ulNow + 2'000'000'000ull;
+		gamescope::AgsLogHeldReleasePoints();
+		for ( const auto &xdg_win : g_steamcompmgr_xdg_wins )
+		{
+			size_t uTreeHeld = 0;
+			for ( const auto &[ pSurface, tree ] : xdg_win->xdg().treeSurfaces )
+				uTreeHeld += tree.pReleasePoint ? 1 : 0;
+			xwm_log.infof( "ags_release: window %u commits %zu tree surfaces %zu (%zu hold a release point) content %p",
+				xdg_win->xdg().id, xdg_win->commit_queue.size(), xdg_win->xdg().treeSurfaces.size(), uTreeHeld,
+				(void *)xdg_win->xdg().surface.override_surface.load() );
+		}
+	}
+#endif
 }
 
 

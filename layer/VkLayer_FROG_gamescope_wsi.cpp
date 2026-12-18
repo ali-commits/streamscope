@@ -1558,6 +1558,9 @@ namespace GamescopeWSILayer {
       const VkAllocationCallbacks*     pAllocator) {
       if (auto state = gamescopeSwapchains.find(swapchain)) {
         gamescope_swapchain_destroy(state->object);
+        // AGS: sent now, not with the client's next request: the compositor hands this
+        // swapchain's images back on it, and the driver below waits for them.
+        wl_display_flush(state->display);
         wl_event_queue_destroy(state->eventQueue);
       }
       gamescopeSwapchains.erase(swapchain);
