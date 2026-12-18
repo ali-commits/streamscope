@@ -45,6 +45,9 @@ protocols = [
 
 	# wlroots protocols
 	'wlr-layer-shell-unstable-v1.xml',
+
+	# KDE protocols: the desktop's output order picks the full screen output.
+	'kde-output-order-v1.xml',
 ]
 
 protocols_client_src = []

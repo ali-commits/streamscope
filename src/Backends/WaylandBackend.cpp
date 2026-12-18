@@ -16,6 +16,7 @@
 #include "ags_cross_gpu.hpp"
 #include "ags_follow_window.hpp"
 #include "ags_remote.hpp"
+#include "ags_fullscreen_output.hpp"
 
 #include <cstring>
 #include <unordered_map>
@@ -45,6 +46,7 @@
 #include <pointer-constraints-unstable-v1-client-protocol.h>
 #include <relative-pointer-unstable-v1-client-protocol.h>
 #include <primary-selection-unstable-v1-client-protocol.h>
+#include <kde-output-order-v1-client-protocol.h>
 #include <fractional-scale-v1-client-protocol.h>
 #include <xdg-toplevel-icon-v1-client-protocol.h>
 #include <linux-drm-syncobj-v1-client-protocol.h>
@@ -446,6 +448,8 @@ namespace gamescope
         // The current mode, physical pixels.
         int32_t nWidth = 0;
         int32_t nHeight = 0;
+        // wl_output.name, such as DP-4.
+        std::string sName;
     };
 
 
@@ -893,6 +897,20 @@ namespace gamescope
 
         void UpdateFullscreenState();
 
+        // The output full screen asks for: -O, else the desktop's first output, else nullptr.
+        wl_output *FullscreenOutput()
+        {
+            std::vector<wl_output *> outputs;
+            std::vector<std::string> names;
+            for ( auto &[ pOutput, info ] : m_pOutputs )
+            {
+                outputs.push_back( pOutput );
+                names.push_back( info.sName );
+            }
+            int nIndex = ags_fullscreen_output::pick( g_sOutputName ? g_sOutputName : "", m_OutputOrder, names );
+            return nIndex >= 0 ? outputs[ nIndex ] : nullptr;
+        }
+
         WaylandOutputInfo *GetOutputInfo( wl_output *pOutput )
         {
             auto iter = m_pOutputs.find( pOutput );
@@ -938,6 +956,10 @@ namespace gamescope
         void Wayland_Output_Name( wl_output *pOutput, const char *pName );
         void Wayland_Output_Description( wl_output *pOutput, const char *pDescription );
         static const wl_output_listener s_OutputListener;
+
+        void Wayland_OutputOrder_Output( kde_output_order_v1 *pOrder, const char *pName );
+        void Wayland_OutputOrder_Done( kde_output_order_v1 *pOrder );
+        static const kde_output_order_v1_listener s_OutputOrderListener;
 
         void Wayland_Seat_Capabilities( wl_seat *pSeat, uint32_t uCapabilities );
         static const wl_seat_listener s_SeatListener;
@@ -1016,6 +1038,9 @@ namespace gamescope
         } m_WPColorManagerFeatures;
 
         std::unordered_map<wl_output *, WaylandOutputInfo> m_pOutputs;
+        kde_output_order_v1 *m_pOutputOrder = nullptr;
+        std::vector<std::string> m_OutputOrder;
+        std::vector<std::string> m_PendingOutputOrder;
 
         libdecor *m_pLibDecor = nullptr;
 
@@ -1058,6 +1083,11 @@ namespace gamescope
         .scale       = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Output_Scale ),
         .name        = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Output_Name ),
         .description = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Output_Description ),
+    };
+    const kde_output_order_v1_listener CWaylandBackend::s_OutputOrderListener =
+    {
+        .output = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_OutputOrder_Output ),
+        .done   = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_OutputOrder_Done ),
     };
     const wl_seat_listener CWaylandBackend::s_SeatListener =
     {
@@ -1295,7 +1325,12 @@ namespace gamescope
         if ( m_bDesiredFullscreenState != g_bFullscreen && m_bVisible && m_Planes[0].HasToplevel() )
         {
             if ( m_bDesiredFullscreenState )
-                libdecor_frame_set_fullscreen( m_Planes[0].GetFrame(), nullptr );
+            {
+                wl_output *pOutput = m_pBackend->FullscreenOutput();
+                WaylandOutputInfo *pInfo = pOutput ? m_pBackend->GetOutputInfo( pOutput ) : nullptr;
+                xdg_log.infof( "fullscreen on %s", pInfo ? pInfo->sName.c_str() : "the compositor's choice" );
+                libdecor_frame_set_fullscreen( m_Planes[0].GetFrame(), pOutput );
+            }
             else
                 libdecor_frame_unset_fullscreen( m_Planes[0].GetFrame() );
 
@@ -3581,6 +3616,11 @@ namespace gamescope
             wl_output_add_listener( pOutput , &s_OutputListener, this );
             m_pOutputs.emplace( std::make_pair<struct wl_output *, WaylandOutputInfo>( std::move( pOutput ), WaylandOutputInfo{} ) );
         }
+        else if ( !strcmp( pInterface, kde_output_order_v1_interface.name ) )
+        {
+            m_pOutputOrder = (kde_output_order_v1 *)wl_registry_bind( pRegistry, uName, &kde_output_order_v1_interface, 1u );
+            kde_output_order_v1_add_listener( m_pOutputOrder, &s_OutputOrderListener, this );
+        }
         else if ( !strcmp( pInterface, frog_color_management_factory_v1_interface.name ) )
         {
             m_pFrogColorMgmtFactory = (frog_color_management_factory_v1 *)wl_registry_bind( pRegistry, uName, &frog_color_management_factory_v1_interface, 1u );
@@ -3762,6 +3802,16 @@ namespace gamescope
     }
     void CWaylandBackend::Wayland_Output_Name( wl_output *pOutput, const char *pName )
     {
+        m_pOutputs[ pOutput ].sName = pName;
+    }
+    void CWaylandBackend::Wayland_OutputOrder_Output( kde_output_order_v1 *pOrder, const char *pName )
+    {
+        m_PendingOutputOrder.emplace_back( pName );
+    }
+    void CWaylandBackend::Wayland_OutputOrder_Done( kde_output_order_v1 *pOrder )
+    {
+        m_OutputOrder = std::move( m_PendingOutputOrder );
+        m_PendingOutputOrder.clear();
     }
     void CWaylandBackend::Wayland_Output_Description( wl_output *pOutput, const char *pDescription )
     {

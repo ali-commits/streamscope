@@ -76,3 +76,6 @@ test('ags_remote', ags_remote_test)
 
 ags_pipewire_thread_test = executable('ags_pipewire_thread_test', 'test_ags_pipewire_thread.cpp')
 test('ags_pipewire_thread', ags_pipewire_thread_test, args: [files('../src/pipewire.cpp')])
+
+ags_fullscreen_output_test = executable('ags_fullscreen_output_test', 'test_ags_fullscreen_output.cpp')
+test('ags_fullscreen_output', ags_fullscreen_output_test)

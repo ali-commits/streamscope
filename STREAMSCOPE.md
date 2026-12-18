@@ -61,6 +61,14 @@ or any other value keeps the behaviour exactly as before.
   window size decides. Super+F is overridden on the next frame.
 - The window title and icon still follow the focused window, as before.
 
+## Full screen output
+
+- Nested on Wayland, full screen asks for one output instead of letting the compositor take
+  the focused one: the first `-O`/`--prefer-output` name that is connected, else the first
+  output of the desktop's order (`kde_output_order_v1`, KDE's primary), else the
+  compositor's choice (GNOME has no such protocol). One `xdg_backend` line names the output.
+  `ags_fullscreen_output::pick` is unit tested (`tests/test_ags_fullscreen_output.cpp`).
+
 ## Cross-GPU presentation
 
 The Wayland backend binds linux-dmabuf version 4 and compares the default feedback's
