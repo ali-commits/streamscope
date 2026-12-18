@@ -118,6 +118,7 @@ static const int g_nBaseCursorScale = 36;
 #include "ags_cursor.hpp"
 #include "ags_identity.hpp"
 #include "ags_follow_window.hpp"
+#include "ags_frame.hpp"
 #include "ags_wine_wayland.hpp"
 #include "ags_remote.hpp"
 #if HAVE_PIPEWIRE
@@ -1974,6 +1975,95 @@ static bool g_bAgsFollowOneToOne = false;
 // Nested local play: the size the picture is composed at, the game's drawn shape (0x0: the screen).
 static ags_follow::Size g_agsFollowPicture{ 0, 0 };
 
+static ags_frame::Reporter s_agsReporter;
+// This pass's focus snapshot, for the AGS_REMOTE render report later in the pass.
+static std::optional<ags_frame::Focus> s_agsFocus;
+
+// The only reader of window and surface fields for MyGS reporting. A native window's sizes are
+// read under wlserver_lock, which the wlserver thread holds while a commit writes them, so they
+// come from one commit. No focus window (Wine hides its surface at start, a stream ends): nullopt.
+static std::optional<ags_frame::Focus> ags_snapshot_focus( global_focus_t *pFocus )
+{
+	steamcompmgr_win_t *w = pFocus ? pFocus->focusWindow : nullptr;
+	if ( !w )
+		return std::nullopt;
+
+	ags_frame::Focus focus;
+	focus.seq = w->seq;
+	focus.overlay = w->IsAnyOverlay();
+	focus.fullscreen = window_is_fullscreen( w );
+	// The original buffer, before any upscaling. XDG queues only the chosen content surface here.
+	if ( const commit_t *commit = get_window_last_done_commit_peek( w ); commit && commit->buf )
+	{
+		focus.renderW = commit->buf->width;
+		focus.renderH = commit->buf->height;
+	}
+
+	if ( w->type == steamcompmgr_win_type_t::XDG )
+	{
+		wlserver_lock();
+		const auto &surface = w->xdg().surface;
+		focus.windowW = surface.nSurfaceWidth;
+		focus.windowH = surface.nSurfaceHeight;
+		focus.sizeW = surface.nContentWidth;
+		focus.sizeH = surface.nContentHeight;
+		// What paint_window drew this pass: the content's buffer alone, else the whole window. The
+		// buffer, not the surface size: in a mode below the screen Wine scales a smaller buffer
+		// (1920x1080) to the full surface (2560x1080).
+		const bool bTree = w->xdg().bPaintTree;
+		focus.drawnW = bTree ? surface.nSurfaceWidth : surface.nBufferWidth;
+		focus.drawnH = bTree ? surface.nSurfaceHeight : surface.nBufferHeight;
+		wlserver_unlock( false );
+	}
+	else if ( w->type == steamcompmgr_win_type_t::XWAYLAND )
+	{
+		focus.viewable = w->xwayland().a.map_state == IsViewable;
+		focus.windowW = focus.sizeW = focus.drawnW = w->xwayland().a.width;
+		focus.windowH = focus.sizeH = focus.drawnH = w->xwayland().a.height;
+	}
+	return focus;
+}
+
+// After the pass's paint: host events, the follow decisions and the nested window's shape.
+static void ags_after_paint( global_focus_t *pFocus, ags_frame::Painted painted )
+{
+	s_agsFocus = ags_snapshot_focus( pFocus );
+	gamescope::INestedHints *pHints = pFocus ? pFocus->GetNestedHints() : nullptr;
+	const ags_frame::Inputs inputs{ ags_follow::enabled() && pHints, ags_follow::content_enabled() && pHints,
+		uint32_t( g_nNestedWidth ), uint32_t( g_nNestedHeight ), get_time_in_nanos() };
+	const ags_frame::Events events = s_agsReporter.step( s_agsFocus, painted, inputs );
+
+	if ( events.focus )
+		ags_ready::focus( *events.focus );
+	if ( events.firstFrame )
+		ags_ready::first_frame( *events.firstFrame, painted.time );
+	if ( events.size )
+		ags_ready::window_size( events.size->window, events.size->width, events.size->height );
+
+	if ( events.followChanged )
+	{
+		xwm_log.infof( "Follow window: %s", *events.followWindow ? "windowed" : "fullscreen" );
+		hasRepaint = true;
+	}
+	if ( events.followWindow )
+	{
+		const ags_follow::Size size = events.followWindow->value_or( ags_follow::Size{ 0, 0 } );
+		g_bAgsFollowOneToOne = pHints->SetFollowWindow( size.width, size.height ) && events.followWindow->has_value();
+	}
+	if ( events.followContent )
+	{
+		const ags_follow::Size picture = *events.followContent;
+		const ags_follow::Size screen{ inputs.screenW, inputs.screenH };
+		if ( pHints->SetFollowContent( picture.width, picture.height ) )
+		{
+			g_agsFollowPicture = picture == screen ? ags_follow::Size{ 0, 0 } : picture;
+			xwm_log.infof( "AGS follow: game draws %ux%u, screen %ux%u -> picture %ux%u",
+				events.drawn.width, events.drawn.height, screen.width, screen.height, picture.width, picture.height );
+			hasRepaint = true;
+		}
+	}
+}
+
 void calc_scale_factor_scaler(GamescopeUpscaleScaler eScaler, float &out_scale_x, float &out_scale_y, float sourceWidth, float sourceHeight)
 {
 	if ( g_bAgsFollowOneToOne )
@@ -3699,8 +3789,9 @@ gamescope::ConVar<bool> cv_paint_external_overlay_plane{ "paint_external_overlay
 gamescope::ConVar<bool> cv_paint_cursor_plane{ "paint_cursor_plane", true };
 gamescope::ConVar<bool> cv_paint_mura_plane{ "paint_mura_plane", true };
 
+// painted: set when the frame was presented, for ags_after_paint.
 static void
-paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
+paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Painted &painted )
 {
 	if ( !pFocus )
 		return;
@@ -4112,26 +4203,8 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 		return;
 	}
 
-	if ( ags_ready::fd >= 0 && pConnector && agsGameFrame && w && !w->ags_first_frame &&
-	     !w->IsAnyOverlay() && (w->type != steamcompmgr_win_type_t::XWAYLAND ||
-	                          w->xwayland().a.map_state == IsViewable) )
-	{
-		w->ags_first_frame = true;
-		ags_ready::first_frame(w->seq, get_time_in_nanos());
-	}
-
-	// The focus window can be gone (focus left a hidden surface): nothing to report then.
-	if ( ags_ready::fd >= 0 && pConnector && w && w->ags_first_frame && !w->IsAnyOverlay() )
-	{
-		static ags_ready::SizeReporter s_size;
-		std::optional<ags_ready::WindowSize> oSize;
-		if ( w->type == steamcompmgr_win_type_t::XDG )
-			oSize = ags_ready::WindowSize{ w->seq, w->xdg().surface.nContentWidth, w->xdg().surface.nContentHeight };
-		else if ( w->type == steamcompmgr_win_type_t::XWAYLAND )
-			oSize = ags_ready::WindowSize{ w->seq, w->xwayland().a.width, w->xwayland().a.height };
-		if ( s_size.due( oSize ) )
-			ags_ready::window_size( oSize->window, oSize->width, oSize->height );
-	}
+	if ( pConnector )
+		painted = ags_frame::Painted{ true, agsGameFrame, get_time_in_nanos() };
 
 	// A torn frame can be replaced before the next vblank pass reports it.
 	commit_t *pTornCommit = async && pConnector ? pFocus->HeldCommits[ HELD_COMMIT_BASE ].get() : nullptr;
@@ -6577,7 +6650,7 @@ map_win(xwayland_ctx_t* ctx, Window id, unsigned long sequence)
 	if ( w->xwayland().a.c_class == InputOutput && !w->xwayland().a.override_redirect &&
 	     !w->IsAnyOverlay() && !w->isSysTrayIcon && !win_is_useless( w ) )
 	{
-		w->ags_first_frame = false;
+		s_agsReporter.mapped( w->seq );
 		ags_ready::mapped(w->seq, w->pid, w->appID);
 	}
 }
@@ -7594,15 +7667,10 @@ static ags_remote::RenderSize s_AgsRenderSize;
 
 static void ags_remote_report_render()
 {
-	const auto *focus = GetCurrentFocus();
-	steamcompmgr_win_t *w = focus ? focus->focusWindow : nullptr;
-	if ( !w || w->IsAnyOverlay() )
+	if ( !s_agsFocus || s_agsFocus->overlay || !s_agsFocus->renderW )
 		return;
 
-	// XDG queues only the chosen content surface here. Other surfaces stay in treeSurfaces.
-	// For both XDG and Xwayland use the original buffer, before any upscaling.
-	const commit_t *commit = get_window_last_done_commit_peek( w );
-	if ( commit && commit->buf && s_AgsRenderSize.Update( commit->buf->width, commit->buf->height ) )
+	if ( s_AgsRenderSize.Update( s_agsFocus->renderW, s_agsFocus->renderH ) )
 		ags_ready::emit_remote( "render seq=%u width=%d height=%d\n",
 		                        s_AgsRemote.seq, s_AgsRenderSize.width, s_AgsRenderSize.height );
 }
@@ -11769,18 +11837,6 @@ steamcompmgr_main(int argc, char **argv)
 
 		ApplyPendingUpscaleSettings();
 
-		if ( ags_ready::fd >= 0 )
-		{
-			static uint64_t lastFocus = 0;
-			const auto *focus = GetCurrentFocus();
-			uint64_t window = focus && focus->focusWindow ? focus->focusWindow->seq : 0;
-			if ( window != lastFocus )
-			{
-				lastFocus = window;
-				ags_ready::focus(window);
-			}
-		}
-
 		g_bSteamIsActiveWindow = GetCurrentFocus() && window_is_steam( GetCurrentFocus()->focusWindow );
 
 		// If we're in the middle of a fade, then keep us
@@ -11789,6 +11845,7 @@ steamcompmgr_main(int argc, char **argv)
 			hasRepaint = true;
 
 		bool bPainted = false;
+		ags_frame::Painted agsPainted;
 
 		static int nIgnoredOverlayRepaints = 0;
 		static uint64_t s_ulLastContentPaintTime = 0;
@@ -11836,52 +11893,6 @@ steamcompmgr_main(int argc, char **argv)
 				const bool bRelativeMouseMode = bImageEmpty && bHasPointerConstraint && !bExcludedAppId;
 
 				pPaintFocus->GetNestedHints()->SetRelativeMouseMode( bRelativeMouseMode );
-			}
-
-			if ( ags_follow::enabled() && pPaintFocus->GetNestedHints() )
-			{
-				static ags_follow::Follower s_follower;
-				std::optional<ags_follow::Window> oWindow;
-				if ( steamcompmgr_win_t *w = pPaintFocus->focusWindow )
-					oWindow = ags_follow::Window{ uint32_t( w->GetGeometry().nWidth ), uint32_t( w->GetGeometry().nHeight ), window_is_fullscreen( w ) };
-				if ( s_follower.update( oWindow, g_nNestedWidth, g_nNestedHeight, get_time_in_nanos() ) )
-				{
-					xwm_log.infof( "Follow window: %s", s_follower.current ? "windowed" : "fullscreen" );
-					hasRepaint = true;
-				}
-				if ( s_follower.decided )
-				{
-					const ags_follow::Size size = s_follower.current.value_or( ags_follow::Size{ 0, 0 } );
-					g_bAgsFollowOneToOne = pPaintFocus->GetNestedHints()->SetFollowWindow( size.width, size.height ) && s_follower.current;
-				}
-			}
-
-			if ( ags_follow::content_enabled() && pPaintFocus->GetNestedHints() )
-			{
-				static ags_follow::ContentFollower s_content;
-				std::optional<ags_follow::Size> oContent;
-				if ( steamcompmgr_win_t *w = pPaintFocus->focusWindow )
-				{
-					// What paint_window draws: a native window's content alone, else the whole window.
-					// The content's buffer, not its surface size: in a mode below the screen Wine
-					// scales a smaller buffer (1920x1080) to the full surface (2560x1080).
-					if ( w->type == steamcompmgr_win_type_t::XDG && !w->xdg().bPaintTree )
-						oContent = ags_follow::Size{ uint32_t( std::max( w->xdg().surface.nBufferWidth.load(), 0 ) ), uint32_t( std::max( w->xdg().surface.nBufferHeight.load(), 0 ) ) };
-					else
-						oContent = ags_follow::Size{ uint32_t( std::max( w->GetGeometry().nWidth, 0 ) ), uint32_t( std::max( w->GetGeometry().nHeight, 0 ) ) };
-				}
-				const ags_follow::Size screen{ uint32_t( g_nNestedWidth ), uint32_t( g_nNestedHeight ) };
-				if ( s_content.update( oContent, screen, get_time_in_nanos() ) )
-				{
-					const bool bFollow = !( s_content.current == screen );
-					if ( pPaintFocus->GetNestedHints()->SetFollowContent( s_content.current.width, s_content.current.height ) )
-					{
-						g_agsFollowPicture = bFollow ? s_content.current : ags_follow::Size{ 0, 0 };
-						xwm_log.infof( "AGS follow: game draws %ux%u, screen %ux%u -> picture %ux%u",
-							oContent->width, oContent->height, screen.width, screen.height, s_content.current.width, s_content.current.height );
-						hasRepaint = true;
-					}
-				}
 			}
 
 			// HACK: Disable tearing if we have an overlay to avoid stutters right now
@@ -12013,7 +12024,10 @@ steamcompmgr_main(int argc, char **argv)
 
 			if ( bShouldPaint )
 			{
-				paint_all( pPaintFocus, eFlipType == FlipType::Async, bRepeatFrame );
+				ags_frame::Painted painted;
+				paint_all( pPaintFocus, eFlipType == FlipType::Async, bRepeatFrame, painted );
+				if ( pPaintFocus == GetCurrentFocus() )
+					agsPainted = painted;
 
 				bPainted = true;
 			}
@@ -12045,6 +12059,9 @@ steamcompmgr_main(int argc, char **argv)
 				script.Manager().CallHook( "OnPostPaint" );
 			}
 		}
+
+		// After the repaint flags are cleared, so a follow change repaints in the next pass.
+		ags_after_paint( GetCurrentFocus(), agsPainted );
 
 		publish_mangoapp_snapshot();
 		publish_mangoapp_connector_snapshots();

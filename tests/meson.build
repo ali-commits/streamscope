@@ -63,6 +63,8 @@ ags_follow_window_test = executable('ags_follow_window_test', 'test_ags_follow_w
 test('ags_follow_window', ags_follow_window_test)
 ags_ready_size_test = executable('ags_ready_size_test', 'test_ags_ready_size.cpp')
 test('ags_ready_size', ags_ready_size_test)
+ags_frame_test = executable('ags_frame_test', 'test_ags_frame.cpp')
+test('ags_frame', ags_frame_test)
 
 ags_wine_wayland_test = executable('ags_wine_wayland_test', 'test_ags_wine_wayland.cpp')
 test('ags_wine_wayland', ags_wine_wayland_test)
