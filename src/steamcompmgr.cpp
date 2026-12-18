@@ -4113,7 +4113,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 		return;
 	}
 
-	if ( ags_ready::fd >= 0 && pConnector && agsGameFrame && !w->ags_first_frame &&
+	if ( ags_ready::fd >= 0 && pConnector && agsGameFrame && w && !w->ags_first_frame &&
 	     !w->IsAnyOverlay() && (w->type != steamcompmgr_win_type_t::XWAYLAND ||
 	                          w->xwayland().a.map_state == IsViewable) )
 	{
@@ -4121,28 +4121,17 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame )
 		ags_ready::first_frame(w->seq, get_time_in_nanos());
 	}
 
-	if ( ags_ready::fd >= 0 && pConnector && w->ags_first_frame && !w->IsAnyOverlay() )
+	// The focus window can be gone (focus left a hidden surface): nothing to report then.
+	if ( ags_ready::fd >= 0 && pConnector && w && w->ags_first_frame && !w->IsAnyOverlay() )
 	{
-		static uint64_t s_ulSizeWindow = 0;
-		static int32_t s_nSizeWidth = 0, s_nSizeHeight = 0;
-		int32_t nWidth = 0, nHeight = 0;
+		static ags_ready::SizeReporter s_size;
+		std::optional<ags_ready::WindowSize> oSize;
 		if ( w->type == steamcompmgr_win_type_t::XDG )
-		{
-			nWidth = w->xdg().surface.nContentWidth;
-			nHeight = w->xdg().surface.nContentHeight;
-		}
+			oSize = ags_ready::WindowSize{ w->seq, w->xdg().surface.nContentWidth, w->xdg().surface.nContentHeight };
 		else if ( w->type == steamcompmgr_win_type_t::XWAYLAND )
-		{
-			nWidth = w->xwayland().a.width;
-			nHeight = w->xwayland().a.height;
-		}
-		if ( nWidth > 0 && nHeight > 0 && ( w->seq != s_ulSizeWindow || nWidth != s_nSizeWidth || nHeight != s_nSizeHeight ) )
-		{
-			s_ulSizeWindow = w->seq;
-			s_nSizeWidth = nWidth;
-			s_nSizeHeight = nHeight;
-			ags_ready::window_size( w->seq, nWidth, nHeight );
-		}
+			oSize = ags_ready::WindowSize{ w->seq, w->xwayland().a.width, w->xwayland().a.height };
+		if ( s_size.due( oSize ) )
+			ags_ready::window_size( oSize->window, oSize->width, oSize->height );
 	}
 
 	// A torn frame can be replaced before the next vblank pass reports it.

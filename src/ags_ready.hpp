@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <optional>
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -147,6 +148,29 @@ namespace ags_ready
 
 	// The size the game's window draws at, in its own coordinates: a native window's content
 	// surface, an X window's geometry. The host compares it with the game screen it set.
+	// The focused game window's size, for window_size().
+	struct WindowSize
+	{
+		uint64_t window;
+		int32_t width, height;
+		bool operator==(const WindowSize &) const = default;
+	};
+
+	// One window-size event per new size. No window (focus left, as when Wine hides a surface
+	// at start or a stream ends) or an empty size sends nothing.
+	struct SizeReporter
+	{
+		std::optional<WindowSize> last;
+
+		bool due(std::optional<WindowSize> size)
+		{
+			if (!size || size->width <= 0 || size->height <= 0 || last == size)
+				return false;
+			last = size;
+			return true;
+		}
+	};
+
 	inline void window_size(uint64_t window, int32_t width, int32_t height)
 	{
 		emit("window-size window=%llu width=%d height=%d\n",
