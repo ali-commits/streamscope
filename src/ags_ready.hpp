@@ -177,6 +177,19 @@ namespace ags_ready
 		     static_cast<unsigned long long>(window), int(width), int(height));
 	}
 
+	struct Launcher
+	{
+		uint64_t window;
+		bool on;
+		bool operator==(const Launcher &) const = default;
+	};
+
+	// The focused game window is (on=1) or stopped being (on=0) a launcher the host drives with keys.
+	inline void launcher(uint64_t window, bool on)
+	{
+		emit("launcher window=%llu on=%d\n", static_cast<unsigned long long>(window), on ? 1 : 0);
+	}
+
 	inline void first_frame(uint64_t window, uint64_t time)
 	{
 		emit("first-frame window=%llu t=%llu\n",

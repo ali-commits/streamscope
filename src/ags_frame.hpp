@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <optional>
 #include <unordered_set>
+#include <utility>
 
 // MyGS reporting for one compositor pass: the focus window as plain values (read once by
 // ags_snapshot_focus, the only reader of window and surface fields), and the rules that turn it
@@ -24,6 +25,7 @@ namespace ags_frame
 		int32_t sizeW = 0, sizeH = 0;     // window-size: a native window's content surface, an X window's geometry
 		int32_t drawnW = 0, drawnH = 0;   // what paint draws: a native window's content buffer alone, else the window
 		int32_t renderW = 0, renderH = 0; // the last done commit's buffer, 0x0 without one
+		bool software = false;            // a native window whose painted buffer is wl_shm (CPU drawn)
 	};
 
 	// paint_all's result for the focus: presented, and whether a non-transparent layer of the
@@ -52,6 +54,33 @@ namespace ags_frame
 		std::optional<ags_follow::Target> followWindow; // once decided, every pass
 		std::optional<ags_follow::Size> followContent;  // when it changed
 		ags_follow::Size drawn{0, 0};                    // what the game draws, with followContent
+		std::optional<ags_ready::Launcher> launcher;
+	};
+
+	// A launcher is a native window drawn on the CPU (Wine's GDI), not by the GPU. Proton turns
+	// Xalia off under Wine's Wayland driver, so the host drives it with navigation keys. A game
+	// can show a software frame or two before its first GPU frame: on only after 1 s of them.
+	struct LauncherReporter
+	{
+		static constexpr uint64_t k_holdNanos = 1'000'000'000;
+		uint64_t candidate = 0, since = 0; // the software focus window and when it became one
+		uint64_t on = 0;                   // the window that has on=1
+
+		std::optional<ags_ready::Launcher> step(uint64_t seq, bool software, uint64_t now)
+		{
+			if (!software)
+				seq = 0;
+			if (seq != candidate)
+			{
+				candidate = seq;
+				since = now;
+			}
+			if (on && on != seq)
+				return ags_ready::Launcher{std::exchange(on, 0), false};
+			if (seq && !on && now - since >= k_holdNanos)
+				return ags_ready::Launcher{on = seq, true};
+			return std::nullopt;
+		}
 	};
 
 	struct Reporter
@@ -61,6 +90,7 @@ namespace ags_frame
 		ags_ready::SizeReporter size;
 		ags_follow::Follower follower;
 		ags_follow::ContentFollower content;
+		LauncherReporter launcher;
 
 		// An X window mapped (again): its next frame is a first frame.
 		void mapped(uint64_t seq) { framed.erase(seq); }
@@ -82,6 +112,8 @@ namespace ags_frame
 				if (framed.contains(seq) && size.due(ags_ready::WindowSize{seq, focus->sizeW, focus->sizeH}))
 					e.size = size.last;
 			}
+
+			e.launcher = launcher.step(seq, focus && focus->software, in.now);
 
 			if (in.followWindow)
 			{

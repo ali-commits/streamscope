@@ -363,6 +363,8 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	}
 
 	struct wlr_buffer *buf = wlr_buffer_lock( tex->buf );
+	struct wlr_shm_attributes shm;
+	const bool bShm = wlr_buffer_get_shm( buf, &shm );
 
 	gpuvis_trace_printf( "xwayland_surface_commit wlr_surface %p", wlr_surface );
 
@@ -375,6 +377,7 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 	}
 	else if (wlserver_xdg_surface_info)
 	{
+		wlserver_xdg_surface_info->bToplevelShm = bShm;
 		wlserver_xdg_commit( std::move( entry ) );
 	}
 	else if ( auto *pOwner = wlserver_subsurface_owner( wlr_surface ) )
@@ -433,6 +436,7 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 			pOwner->nContentY = nY;
 			pOwner->nContentWidth = wlr_surface->current.width;
 			pOwner->nContentHeight = wlr_surface->current.height;
+			pOwner->bContentShm = bShm;
 			wlserver_xdg_commit( std::move( entry ) );
 		}
 		else

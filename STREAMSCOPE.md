@@ -179,6 +179,11 @@ the game's environment.
 - A native surface that belongs to no window (a cursor, a detached client surface) has its
   buffers released at once and gets no frame callbacks, like a hidden surface elsewhere.
   `N commits wait for a window` (every 64) means Xwayland commits pile up.
+- A focused native window whose painted buffer (its content's, else its toplevel's) is wl_shm
+  for 1 s without a break is a launcher: `launcher window=<seq> on=1` on `AGS_EVENT_FD`. It ends
+  (`launcher window=<seq> on=0`, at once) on a dmabuf frame, a focus change or no focus window.
+  Under Wine's Wayland driver Proton turns Xalia off, so the host drives a launcher with keys.
+  X11 windows never send it. Tests: `tests/test_ags_frame.cpp`.
 
 Not done: xdg_popup surfaces (Wine uses subsurfaces), the content's viewport source box
 when it is smaller than its buffer while the tree is painted (the buffer around it shows),

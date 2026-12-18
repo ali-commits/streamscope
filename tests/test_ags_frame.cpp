@@ -16,7 +16,7 @@ static Focus window(uint64_t seq, int32_t w, int32_t h)
 
 static bool quiet(const Events &e)
 {
-	return !e.focus && !e.firstFrame && !e.size && !e.followChanged && !e.followWindow && !e.followContent;
+	return !e.focus && !e.firstFrame && !e.size && !e.followChanged && !e.followWindow && !e.followContent && !e.launcher;
 }
 
 int main()
@@ -127,6 +127,52 @@ int main()
 		in.now = 1200 * ms;
 		e = r.step(game, none, in);
 		assert((e.followContent == ags_follow::Size{1920, 1080}) && (e.drawn == ags_follow::Size{1920, 1080}));
+	}
+
+	// Launcher: a native window drawn on the CPU for 1 s; off at once when that ends.
+	{
+		constexpr uint64_t ms = 1'000'000;
+		using L = ags_ready::Launcher;
+		auto at = [](uint64_t now) { Inputs in{}; in.now = now; return in; };
+		Focus gpu = window(1, 1280, 720);
+		Focus cpu = gpu;
+		cpu.software = true;
+
+		// A GPU window (an X window never has software set) sends nothing, however long.
+		{
+			Reporter r;
+			for (uint64_t t = 0; t <= 3000; t += 500)
+				assert(!r.step(gpu, drawn, at(t * ms)).launcher);
+		}
+
+		Reporter r;
+		// A software frame or two before the first GPU frame: nothing.
+		assert(!r.step(cpu, drawn, at(0)).launcher);
+		assert(!r.step(cpu, drawn, at(500 * ms)).launcher);
+		assert(!r.step(gpu, drawn, at(600 * ms)).launcher);
+		// The hold starts again: on after 1 s of software frames, not before, then no repeats.
+		assert(!r.step(cpu, drawn, at(700 * ms)).launcher);
+		assert(!r.step(cpu, drawn, at(1699 * ms)).launcher);
+		assert((r.step(cpu, drawn, at(1700 * ms)).launcher == L{1, true}));
+		assert(!r.step(cpu, drawn, at(2500 * ms)).launcher);
+		assert(!r.step(cpu, none, at(2600 * ms)).launcher);
+
+		// A GPU frame: off at once, once.
+		assert((r.step(gpu, drawn, at(2700 * ms)).launcher == L{1, false}));
+		assert(!r.step(gpu, drawn, at(4000 * ms)).launcher);
+
+		// Focus moves to another window: off for the launcher, then the new one holds its own 1 s.
+		assert(!r.step(cpu, drawn, at(5000 * ms)).launcher);
+		assert((r.step(cpu, drawn, at(6000 * ms)).launcher == L{1, true}));
+		Focus other = cpu;
+		other.seq = 2;
+		assert((r.step(other, drawn, at(6100 * ms)).launcher == L{1, false}));
+		assert(!r.step(other, drawn, at(7000 * ms)).launcher);
+		assert((r.step(other, drawn, at(7100 * ms)).launcher == L{2, true}));
+
+		// No focus window: off for the window that had on=1, then nothing.
+		assert((r.step(std::nullopt, none, at(7200 * ms)).launcher == L{2, false}));
+		assert(!r.step(std::nullopt, none, at(9000 * ms)).launcher);
 	}
 	return 0;
 }

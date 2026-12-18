@@ -2013,6 +2013,7 @@ static std::optional<ags_frame::Focus> ags_snapshot_focus( global_focus_t *pFocu
 		const bool bTree = w->xdg().bPaintTree;
 		focus.drawnW = bTree ? surface.nSurfaceWidth : surface.nBufferWidth;
 		focus.drawnH = bTree ? surface.nSurfaceHeight : surface.nBufferHeight;
+		focus.software = surface.override_surface ? surface.bContentShm : surface.bToplevelShm;
 		wlserver_unlock( false );
 	}
 	else if ( w->type == steamcompmgr_win_type_t::XWAYLAND )
@@ -2039,6 +2040,8 @@ static void ags_after_paint( global_focus_t *pFocus, ags_frame::Painted painted 
 		ags_ready::first_frame( *events.firstFrame, painted.time );
 	if ( events.size )
 		ags_ready::window_size( events.size->window, events.size->width, events.size->height );
+	if ( events.launcher )
+		ags_ready::launcher( events.launcher->window, events.launcher->on );
 
 	if ( events.followChanged )
 	{

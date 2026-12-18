@@ -79,6 +79,9 @@ struct wlserver_xdg_surface_info
 	std::atomic<int32_t> nContentWidth = { 0 };
 	std::atomic<int32_t> nContentHeight = { 0 };
 	std::atomic<bool> bFullscreen = { false };
+	// AGS: whether the last buffer of the toplevel and of the content subsurface was wl_shm.
+	std::atomic<bool> bToplevelShm = { false };
+	std::atomic<bool> bContentShm = { false };
 
 	struct wl_list link;
 
