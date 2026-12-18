@@ -63,6 +63,8 @@ struct wlserver_wl_surface_info
 	gamescope::WaylandServer::CLinuxDrmSyncobjSurface *pSyncobjSurface = nullptr;
 
 	struct wlr_surface *wlr = nullptr;
+	// AGS: never reused, unlike the wlr_surface address; names the surface on the compositor thread.
+	uint64_t ulSerial = 0;
 	struct wl_listener commit;
 	struct wl_listener destroy;
 

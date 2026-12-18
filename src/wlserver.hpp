@@ -58,6 +58,11 @@ struct ResListEntry_t {
 	// and the root of the surface's subsurface tree (its native window's toplevel).
 	ags_wine_wayland::Box sourcePixels;
 	struct wlr_surface *root = nullptr;
+	// AGS: the serials of surf and root (wlserver_wl_surface_info::ulSerial). With no buf the
+	// entry says the surface's frames go back: its swapchain went, or it is gone (bSurfaceGone).
+	uint64_t surfSerial = 0;
+	uint64_t rootSerial = 0;
+	bool bSurfaceGone = false;
 };
 
 struct wlserver_content_override;

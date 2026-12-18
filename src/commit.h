@@ -73,6 +73,8 @@ struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable,
 
 	uint64_t win_seq = 0;
 	struct wlr_surface *surf = nullptr;
+	// AGS: surf's serial; compared instead of surf, whose address a new surface can take.
+	uint64_t surfSerial = 0;
 	std::vector<wlserver_presentation_feedback_ref> presentation_feedbacks;
 
 	gamescope::PresentTiming present_timing;

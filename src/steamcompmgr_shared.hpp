@@ -48,6 +48,8 @@ struct wlserver_x11_surface_info
 struct wlserver_xdg_surface_info
 {
 	std::atomic<struct wlr_surface *> main_surface;
+	// AGS: the serial of the surface main_surface was set to.
+	std::atomic<uint64_t> ulMainSerial = { 0 };
 	// AGS: the subsurface a native client (Wine) draws the window's content into.
 	std::atomic<struct wlr_surface *> override_surface = { nullptr };
 
@@ -139,7 +141,7 @@ struct steamcompmgr_xdg_win_t
 
 	// Owned by steamcompmgr: the window's other surfaces, and whether the last paint drew the
 	// whole tree in toplevel coordinates (else the content alone, as an X11 window).
-	std::unordered_map<struct wlr_surface *, XdgTreeSurface_t> treeSurfaces;
+	ags_wine_wayland::TreeSurfaces<XdgTreeSurface_t> treeSurfaces;
 	bool bPaintTree = false;
 	size_t uPaintedSurfaces = 0;
 	// Commits of the other surfaces that change the painted tree; capture compares it as it

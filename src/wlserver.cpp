@@ -189,6 +189,9 @@ ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf )
 	wlr_surface_get_buffer_source_box( surf, &source );
 	newEntry.sourcePixels = ags_wine_wayland::source_pixels( source.x, source.y, source.width, source.height, buf->width, buf->height );
 	newEntry.root = wlr_surface_get_root_surface( surf );
+	newEntry.surfSerial = wl_surf->ulSerial;
+	if ( wlserver_wl_surface_info *pRoot = get_wl_surface_info( newEntry.root ) )
+		newEntry.rootSerial = pRoot->ulSerial;
 	newEntry.damageExtents = *pixman_region32_extents( &surf->buffer_damage );
 	if ( wl_surf->x11_surface && wl_surf->x11_surface->override_surface && wl_surf->x11_surface->override_surface != surf )
 	{
@@ -869,6 +872,17 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 
 	wlserver_drag_anchor_forget( surf->wlr );
 
+	// AGS: a native surface's commits and tree buffer go now, whichever window holds them, so
+	// none outlives it (a held release point stalls the client) or is taken for a new surface.
+	if ( !surf->x11_surface && !wlserver_is_xwayland_client( wl_resource_get_client( surf->wlr->resource ) ) )
+	{
+		ResListEntry_t gone{};
+		gone.surf = surf->wlr;
+		gone.surfSerial = surf->ulSerial;
+		gone.bSurfaceGone = true;
+		wlserver_xdg_commit( std::move( gone ) );
+	}
+
 	if ( surf->wlr == wlserver.kb_focus_surface )
 		wlserver.kb_focus_surface = nullptr;
 
@@ -922,6 +936,8 @@ static void wlserver_new_surface(struct wl_listener *l, void *data)
 
 	wlserver_wl_surface_info *wl_surface_info = new wlserver_wl_surface_info;
 	wl_surface_info->wlr = wlr_surf;
+	static uint64_t s_ulSurfaceSerial = 0;
+	wl_surface_info->ulSerial = ++s_ulSurfaceSerial;
 
 	wl_surface_info->destroy.notify = handle_wl_surface_destroy;
 	wl_signal_add( &wlr_surf->events.destroy, &wl_surface_info->destroy );
@@ -1175,6 +1191,7 @@ static void gamescope_swapchain_destroy_co( struct wl_resource *resource )
 			ResListEntry_t entry{};
 			entry.surf = wl_surface_info->wlr;
 			entry.root = wlr_surface_get_root_surface( wl_surface_info->wlr );
+			entry.surfSerial = wl_surface_info->ulSerial;
 			wlserver_xdg_commit( std::move( entry ) );
 		}
 	}
@@ -2443,6 +2460,7 @@ wlserver_xdg_surface_info* waylandy_type_surface_new(struct wl_client *client, s
 	window->xdg().id = ++s_window_serial;
 
 	wlserver_xdg_surface_info* xdg_surface_info = &window->xdg().surface;
+	xdg_surface_info->ulMainSerial = wlserver_surface->ulSerial;
 	xdg_surface_info->main_surface = surface;
 	xdg_surface_info->win = window.get();
 

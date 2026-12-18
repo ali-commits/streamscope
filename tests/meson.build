@@ -68,6 +68,8 @@ test('ags_frame', ags_frame_test)
 
 ags_wine_wayland_test = executable('ags_wine_wayland_test', 'test_ags_wine_wayland.cpp')
 test('ags_wine_wayland', ags_wine_wayland_test)
+ags_tree_surfaces_test = executable('ags_tree_surfaces_test', 'test_ags_tree_surfaces.cpp')
+test('ags_tree_surfaces', ags_tree_surfaces_test)
 
 ags_remote_test = executable('ags_remote_test', 'test_ags_remote.cpp')
 test('ags_remote', ags_remote_test)

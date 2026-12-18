@@ -2978,7 +2978,8 @@ static std::optional<VulkanTimelinePoint_t> GetBufferWait( PooledImage_t &image,
 // AGS: the surfaces of a native (XDG) window that have something to paint, bottom first.
 struct XdgPaintTree_t
 {
-	std::vector<struct wlr_surface *> surfaces;
+	// Surface serials (wlserver_wl_surface_info::ulSerial), never pointers kept past the lock.
+	std::vector<uint64_t> surfaces;
 	std::vector<ags_wine_wayland::TreeSurface> rects;
 	std::vector<size_t> visible;
 	size_t nContent = SIZE_MAX;
@@ -3007,8 +3008,10 @@ static bool xdg_collect_tree( steamcompmgr_win_t *w, const gamescope::Rc<commit_
 	struct Walk_t
 	{
 		XdgPaintTree_t *pTree;
-		std::vector<struct wlr_surface *> all;
-	} walk{ &tree, {} };
+		std::vector<uint64_t> all;
+		uint64_t ulContent;
+		struct wlr_surface *pContent;
+	} walk{ &tree, {}, lastCommit->surfSerial, nullptr };
 
 	auto &treeSurfaces = w->xdg().treeSurfaces;
 	int32_t nToplevelWidth = 0, nToplevelHeight = 0;
@@ -3023,40 +3026,35 @@ static bool xdg_collect_tree( steamcompmgr_win_t *w, const gamescope::Rc<commit_
 			wlr_surface_for_each_surface( pMain, []( struct wlr_surface *pSurface, int nX, int nY, void *pData )
 			{
 				Walk_t *pWalk = (Walk_t *)pData;
-				pWalk->all.push_back( pSurface );
+				wlserver_wl_surface_info *pInfo = get_wl_surface_info( pSurface );
+				const uint64_t ulSerial = pInfo ? pInfo->ulSerial : 0;
+				pWalk->all.push_back( ulSerial );
 				if ( !wlr_surface_has_buffer( pSurface ) || pSurface->current.width <= 0 || pSurface->current.height <= 0 )
 					return;
-				pWalk->pTree->surfaces.push_back( pSurface );
+				if ( ulSerial && ulSerial == pWalk->ulContent )
+					pWalk->pContent = pSurface;
+				pWalk->pTree->surfaces.push_back( ulSerial );
 				pWalk->pTree->rects.push_back( { { nX, nY, pSurface->current.width, pSurface->current.height }, xdg_surface_opaque( pSurface ) } );
 			}, &walk );
 		}
-		for ( size_t i = 0; i < tree.surfaces.size(); i++ )
+		if ( walk.pContent )
 		{
-			if ( tree.surfaces[ i ] == lastCommit->surf )
-			{
-				wlr_surface_get_buffer_source_box( tree.surfaces[ i ], &tree.contentSource );
-				nContentBufferWidth = tree.surfaces[ i ]->current.buffer_width;
-				nContentBufferHeight = tree.surfaces[ i ]->current.buffer_height;
-			}
+			wlr_surface_get_buffer_source_box( walk.pContent, &tree.contentSource );
+			nContentBufferWidth = walk.pContent->current.buffer_width;
+			nContentBufferHeight = walk.pContent->current.buffer_height;
 		}
 		wlserver_unlock();
 	}
 
 	// Forget surfaces that left the tree; their commits unlock their buffers, outside the lock.
-	for ( auto it = treeSurfaces.begin(); it != treeSurfaces.end(); )
-	{
-		if ( std::find( walk.all.begin(), walk.all.end(), it->first ) == walk.all.end() )
-			it = treeSurfaces.erase( it );
-		else
-			++it;
-	}
+	treeSurfaces.keep_only( walk.all );
 
 	// Keep the surfaces with a buffer to paint: their newest commit, or the content's.
 	size_t nKept = 0;
 	for ( size_t i = 0; i < tree.surfaces.size(); i++ )
 	{
 		const bool bTreeSurface = treeSurfaces.contains( tree.surfaces[ i ] );
-		if ( !bTreeSurface && tree.surfaces[ i ] != lastCommit->surf )
+		if ( !bTreeSurface && ( !tree.surfaces[ i ] || tree.surfaces[ i ] != lastCommit->surfSerial ) )
 			continue;
 		if ( !bTreeSurface )
 			tree.nContent = nKept;
@@ -3186,8 +3184,8 @@ static FrameInfo_t::Layer_t *paint_xdg_tree( steamcompmgr_win_t *w, const gamesc
 		}
 		else
 		{
-			auto it = w->xdg().treeSurfaces.find( tree.surfaces[ i ] );
-			if ( it == w->xdg().treeSurfaces.end() || !( pTexture = xdg_tree_surface_texture( it->second ) ) )
+			XdgTreeSurface_t *pSurface = w->xdg().treeSurfaces.find( tree.surfaces[ i ] );
+			if ( !pSurface || !( pTexture = xdg_tree_surface_texture( *pSurface ) ) )
 				continue;
 			flSrcWidth = pTexture->width();
 			flSrcHeight = pTexture->height();
@@ -9554,6 +9552,7 @@ void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, st
 	}
 
 	newCommit->arrival_time = reslistentry.arrival_ns;
+	newCommit->surfSerial = reslistentry.surfSerial;
 	newCommit->bOverrideContent = reslistentry.surf == w->override_surface();
 	newCommit->pAcquirePoint = reslistentry.pAcquirePoint;
 	if ( newCommit->bOverrideContent )
@@ -9761,20 +9760,30 @@ void check_new_xwayland_res(xwayland_ctx_t *ctx)
 // to paint as a layer; the one before goes back to the client.
 static void update_xdg_tree_surface( steamcompmgr_win_t *w, ResListEntry_t &entry )
 {
+	bool bNew = false;
+	XdgTreeSurface_t *pSurface = w->xdg().treeSurfaces.commit( entry.surfSerial, bNew );
+
 	// shortcut: presentation feedback of these surfaces is discarded, not reported presented; report it if a client paces on it.
 	wlserver_lock();
 	wlserver_present_timing_discard( entry.present_timing );
 	wlserver_presentation_feedback_discard( entry.presentation_feedbacks );
+	if ( !pSurface )
+		wlr_buffer_unlock( entry.buf );
 	wlserver_unlock();
+	if ( !pSurface )
+	{
+		xwm_log.debugf( "xdg commit for a destroyed surface" );
+		return;
+	}
 
 	gamescope::Rc<commit_t> commit = new commit_t;
 	commit->win_seq = w->seq;
 	commit->surf = entry.surf;
+	commit->surfSerial = entry.surfSerial;
 	commit->buf = entry.buf;
 	commit->pAcquirePoint = std::move( entry.pAcquirePoint );
 
-	auto [ it, bNew ] = w->xdg().treeSurfaces.try_emplace( entry.surf );
-	XdgTreeSurface_t &surface = it->second;
+	XdgTreeSurface_t &surface = *pSurface;
 	gamescope::Rc<commit_t> previous = std::move( surface.commit );
 	surface.commit = std::move( commit );
 	surface.source = entry.sourcePixels;
@@ -9799,26 +9808,35 @@ void check_new_xdg_res()
 	{
 		if ( !entry.buf )
 		{
-			// A destroyed swapchain's surface (wlserver): its frames go back to the client.
+			// A destroyed surface, or a destroyed swapchain's (the surface lives on): its frames
+			// go back to the client, from whichever window holds them.
+			if ( !entry.surfSerial )
+				continue;
 			for ( const auto &xdg_win : g_steamcompmgr_xdg_wins )
 			{
-				if ( xdg_win->xdg().surface.main_surface != entry.root && xdg_win->xdg().surface.main_surface != entry.surf )
-					continue;
-				size_t uDropped = std::erase_if( xdg_win->commit_queue, [&]( const gamescope::Rc<commit_t> &commit ) { return commit->surf == entry.surf; } );
-				uDropped += xdg_win->xdg().treeSurfaces.erase( entry.surf );
+				size_t uDropped = std::erase_if( xdg_win->commit_queue, [&]( const gamescope::Rc<commit_t> &commit ) { return commit->surfSerial == entry.surfSerial; } );
+				uDropped += entry.bSurfaceGone ? xdg_win->xdg().treeSurfaces.gone( entry.surfSerial ) : xdg_win->xdg().treeSurfaces.drop( entry.surfSerial );
 				if ( uDropped )
 				{
-					xwm_log.infof( "Window %u: a destroyed swapchain's %zu frame(s) went back to the game", xdg_win->xdg().id, uDropped );
+					if ( entry.bSurfaceGone )
+						xwm_log.debugf( "Window %u: a destroyed surface's %zu frame(s) went back to the game", xdg_win->xdg().id, uDropped );
+					else
+						xwm_log.infof( "Window %u: a destroyed swapchain's %zu frame(s) went back to the game", xdg_win->xdg().id, uDropped );
 					hasRepaint = true;
 				}
 			}
 			continue;
 		}
+		// Serials, not addresses: a stale commit of a destroyed root never lands on a new window.
+		auto is_main = [&]( const steamcompmgr_win_t *pWin, struct wlr_surface *pSurface, uint64_t ulSerial )
+		{
+			return pSurface && ulSerial && pWin->xdg().surface.main_surface == pSurface && pWin->xdg().surface.ulMainSerial == ulSerial;
+		};
 		steamcompmgr_win_t *w = nullptr;
 		for ( const auto &xdg_win : g_steamcompmgr_xdg_wins )
 		{
-			if ( xdg_win->xdg().surface.main_surface == entry.surf || xdg_win->xdg().surface.override_surface == entry.surf ||
-				 ( entry.root && xdg_win->xdg().surface.main_surface == entry.root ) )
+			if ( is_main( xdg_win.get(), entry.surf, entry.surfSerial ) || xdg_win->xdg().surface.override_surface == entry.surf ||
+				 is_main( xdg_win.get(), entry.root, entry.rootSerial ) )
 			{
 				w = xdg_win.get();
 				break;
@@ -9841,9 +9859,11 @@ void check_new_xdg_res()
 			continue;
 		}
 		// A surface that became the content leaves the tree's buffers.
-		w->xdg().treeSurfaces.erase( entry.surf );
+		w->xdg().treeSurfaces.drop( entry.surfSerial );
 		update_wayland_res( g_steamcompmgr_xdg_done_commits, w, entry );
 	}
+	for ( const auto &xdg_win : g_steamcompmgr_xdg_wins )
+		xdg_win->xdg().treeSurfaces.end_batch();
 #if AGS_TEST_HOOKS
 	// Every 2 s: what still holds client release points (a held one can stall the client).
 	static uint64_t s_ulNextReport = 0;
@@ -9855,7 +9875,7 @@ void check_new_xdg_res()
 		for ( const auto &xdg_win : g_steamcompmgr_xdg_wins )
 		{
 			size_t uTreeHeld = 0;
-			for ( const auto &[ pSurface, tree ] : xdg_win->xdg().treeSurfaces )
+			for ( const auto &[ ulSerial, tree ] : xdg_win->xdg().treeSurfaces.map )
 				uTreeHeld += tree.pReleasePoint ? 1 : 0;
 			xwm_log.infof( "ags_release: window %u commits %zu tree surfaces %zu (%zu hold a release point) content %p",
 				xdg_win->xdg().id, xdg_win->commit_queue.size(), xdg_win->xdg().treeSurfaces.size(), uTreeHeld,

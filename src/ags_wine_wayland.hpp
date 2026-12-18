@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 // AGS: native Wayland clients, chiefly Wine's Wayland driver (winewayland.drv).
@@ -204,4 +205,53 @@ namespace ags_wine_wayland
 		m.flOffsetY = float( window.flOffsetY - rect.nY / window.flScaleY + ( m.flScaleY != 0.0f ? flSrcY / m.flScaleY : 0.0 ) );
 		return m;
 	}
+
+	// A native window's surfaces other than its content, keyed by a surface serial that is never
+	// reused: a surface destroyed and another made at its address never share an entry.
+	template <typename Surface>
+	struct TreeSurfaces
+	{
+		std::unordered_map<uint64_t, Surface> map;
+		// Destroyed in the batch of commits being handled. A destroyed surface commits nothing
+		// after its gone entry, so this needs no longer memory.
+		std::vector<uint64_t> gone_serials;
+
+		// The entry a commit of this surface goes to, nullptr for a destroyed surface.
+		// bNew: the surface's first commit.
+		Surface *commit( uint64_t ulSerial, bool &bNew )
+		{
+			bNew = false;
+			if ( !ulSerial || std::find( gone_serials.begin(), gone_serials.end(), ulSerial ) != gone_serials.end() )
+				return nullptr;
+			auto [ it, bInserted ] = map.try_emplace( ulSerial );
+			bNew = bInserted;
+			return &it->second;
+		}
+
+		// The surface was destroyed: its entry (and the commit it holds) goes. Returns how many.
+		size_t gone( uint64_t ulSerial )
+		{
+			gone_serials.push_back( ulSerial );
+			return map.erase( ulSerial );
+		}
+
+		// The surface lives on (it became the content, or its swapchain went): forget its buffer.
+		size_t drop( uint64_t ulSerial ) { return map.erase( ulSerial ); }
+
+		void end_batch() { gone_serials.clear(); }
+
+		// Forgets surfaces that left the window's tree.
+		void keep_only( const std::vector<uint64_t> &live )
+		{
+			std::erase_if( map, [&]( const auto &entry ) { return std::find( live.begin(), live.end(), entry.first ) == live.end(); } );
+		}
+
+		Surface *find( uint64_t ulSerial )
+		{
+			auto it = map.find( ulSerial );
+			return it == map.end() ? nullptr : &it->second;
+		}
+		bool contains( uint64_t ulSerial ) const { return map.contains( ulSerial ); }
+		size_t size() const { return map.size(); }
+	};
 }
