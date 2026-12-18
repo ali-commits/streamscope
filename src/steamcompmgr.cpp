@@ -2041,7 +2041,10 @@ static void ags_after_paint( global_focus_t *pFocus, ags_frame::Painted painted 
 	if ( events.size )
 		ags_ready::window_size( events.size->window, events.size->width, events.size->height );
 	if ( events.launcher )
+	{
 		ags_ready::launcher( events.launcher->window, events.launcher->on );
+		xwm_log.infof( "AGS launcher: window %" PRIu64 " %s", events.launcher->window, events.launcher->on ? "draws on the CPU, pad keys on" : "pad keys off" );
+	}
 
 	if ( events.followChanged )
 	{
