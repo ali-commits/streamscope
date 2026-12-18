@@ -11879,8 +11879,10 @@ steamcompmgr_main(int argc, char **argv)
 				if ( steamcompmgr_win_t *w = pPaintFocus->focusWindow )
 				{
 					// What paint_window draws: a native window's content alone, else the whole window.
+					// The content's buffer, not its surface size: in a mode below the screen Wine
+					// scales a smaller buffer (1920x1080) to the full surface (2560x1080).
 					if ( w->type == steamcompmgr_win_type_t::XDG && !w->xdg().bPaintTree )
-						oContent = ags_follow::Size{ uint32_t( std::max( w->xdg().surface.nContentWidth.load(), 0 ) ), uint32_t( std::max( w->xdg().surface.nContentHeight.load(), 0 ) ) };
+						oContent = ags_follow::Size{ uint32_t( std::max( w->xdg().surface.nBufferWidth.load(), 0 ) ), uint32_t( std::max( w->xdg().surface.nBufferHeight.load(), 0 ) ) };
 					else
 						oContent = ags_follow::Size{ uint32_t( std::max( w->GetGeometry().nWidth, 0 ) ), uint32_t( std::max( w->GetGeometry().nHeight, 0 ) ) };
 				}
