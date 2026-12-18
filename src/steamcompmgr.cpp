@@ -30,6 +30,7 @@
  */
 
 #include "ags_ready.hpp"
+#include "ags_highlight.hpp"
 #include "ags_output_mode.hpp"
 #include "backend.h"
 #include "gamescope_shared.h"
@@ -2987,6 +2988,100 @@ struct XdgPaintTree_t
 	struct wlr_fbox contentSource = {};
 };
 
+// All state, including the two output-size caches, belongs to the compositor thread.
+struct Highlight final : gamescope::IWaitable
+{
+	ags_highlight::Server server;
+	uint64_t serial = 0;
+	bool captured = false;
+	struct Cache
+	{
+		ags_highlight::Rect window;
+		int width, height;
+		vec2_t offset, scale;
+		gamescope::OwningRc<CVulkanTexture> texture;
+	} display{}, capture{};
+
+	int GetFD() override { return server.fd(); }
+	void OnPollIn() override
+	{
+		if ( !server.dispatch() )
+			return;
+		display = {};
+		capture = {};
+		++serial;
+		hasRepaint = hasRepaintNonBasePlane = true;
+	}
+
+	bool active() const { return !server.state().boxes.empty(); }
+
+	// Snapshot before overrides and overlays replace the focus transform.
+	ags_highlight::Rect bounds( steamcompmgr_win_t *w, const FrameInfo_t &frame )
+	{
+		if ( !frame.layers.count() || !frame.layers.get( 0 ).tex )
+			return {};
+		double width = frame.layers.get( 0 ).tex->width();
+		double height = frame.layers.get( 0 ).tex->height();
+		if ( w && w->type == steamcompmgr_win_type_t::XDG && w->xdg().bPaintTree )
+		{
+			width = w->xdg().surface.nSurfaceWidth;
+			height = w->xdg().surface.nSurfaceHeight;
+		}
+		else if ( auto commit = w ? get_window_last_done_commit_peek( w ) : nullptr; commit && commit->vulkanTex )
+		{
+			width = commit->vulkanTex->width();
+			height = commit->vulkanTex->height();
+		}
+		return { -frame.focusedWindowOffset.x, -frame.focusedWindowOffset.y,
+			width / frame.focusedWindowScale.x, height / frame.focusedWindowScale.y };
+	}
+
+	void paint( FrameInfo_t &frame, ags_highlight::Rect window, Cache &cache )
+	{
+		if ( window.width <= 0 || window.height <= 0 )
+			return;
+		int width = currentOutputWidth, height = currentOutputHeight;
+		if ( cache.window != window || cache.width != width || cache.height != height )
+		{
+			static bool warned = false;
+			if ( !warned && server.state().mismatch( window ) )
+			{
+				xwm_log.warnf( "Launcher highlight aspect differs from focus, scaling to the painted window" );
+				warned = true;
+			}
+			cache = {};
+			cache.window = window;
+			cache.width = width;
+			cache.height = height;
+			auto image = ags_highlight::render( server.state(), window, width, height );
+			if ( image.pixels.empty() )
+				return;
+			static_assert( 1920 * 1080 * 4 <= CVulkanDevice::upload_buffer_size );
+			CVulkanTexture::createFlags flags;
+			flags.bFlippable = true;
+			cache.texture = vulkan_create_texture_from_bits( image.width, image.height, image.width,
+				image.height, DRM_FORMAT_ARGB8888, flags, image.pixels.data() );
+			cache.offset = { -float( image.x ), -float( image.y ) };
+			cache.scale = { float( image.scale ), float( image.scale ) };
+		}
+		if ( !cache.texture )
+			return;
+		if ( auto layer = frame.layers.push() )
+		{
+			layer->tex = cache.texture;
+			layer->offset = cache.offset;
+			layer->scale = cache.scale;
+			layer->opacity = 1;
+			layer->zpos = g_zposOverlay;
+			layer->colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
+			layer->eAlphaBlendingMode = ALPHA_BLENDING_MODE_PREMULTIPLIED;
+			layer->filter = GamescopeUpscaleFilter::LINEAR;
+			layer->blackBorder = layer->applyColorMgmt = false;
+		}
+	}
+};
+static std::unique_ptr<Highlight> highlight;
+
 // Layers left for what paint_all draws over the window (cursor, overlays, notification).
 static constexpr int k_nXdgTreeReservedLayers = 3;
 
@@ -3174,7 +3269,7 @@ static FrameInfo_t::Layer_t *paint_xdg_tree( steamcompmgr_win_t *w, const gamesc
 	frameInfo->layers.truncate( nFirst );
 
 	const ags_wine_wayland::PointerMapping window{ windowLayer.scale.x, windowLayer.scale.y, windowLayer.offset.x, windowLayer.offset.y };
-	const size_t uMax = size_t( std::max( 1, k_nMaxLayers - nFirst - k_nXdgTreeReservedLayers ) );
+	const size_t uMax = size_t( std::max( 1, k_nMaxLayers - nFirst - k_nXdgTreeReservedLayers - int( highlight && highlight->active() ) ) );
 	const std::vector<size_t> layers = ags_wine_wayland::fit_layers( tree.rects, tree.visible, tree.nContent, uMax );
 	if ( layers.size() < tree.visible.size() )
 	{
@@ -3543,7 +3638,11 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 		pFocus = GetCurrentFocus();
 	}
 
-	if ( !pFocus->focusWindow )
+	// During a focus gap the display keeps the last base. Use it for the
+	// highlight and its final clear too, never for an app-specific capture.
+	const bool held = pFocus && !pFocus->focusWindow && !ulFocusAppId && highlight &&
+		( highlight->active() || highlight->captured ) && pFocus->HeldCommits[HELD_COMMIT_BASE];
+	if ( !pFocus || ( !pFocus->focusWindow && !held ) )
 		return finish( "focus" );
 
 	const bool bAppIdMatches = !ulFocusAppId || pFocus->focusWindow->appID == ulFocusAppId;
@@ -3603,7 +3702,7 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 			return finish( "deadline" );
 	}
 
-	uint64_t ulFocusCommitId = window_last_done_commit_id( pFocus->focusWindow );
+	uint64_t ulFocusCommitId = held ? pFocus->HeldCommits[HELD_COMMIT_BASE]->commitID : window_last_done_commit_id( pFocus->focusWindow );
 	uint64_t ulOverrideCommitId = window_last_done_commit_id( pFocus->overrideWindow );
 	// Combine the underlay and decoration commits so damage to any of them, or a change
 	// in the set itself, pushes a new frame.
@@ -3616,12 +3715,13 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 		ulDecorationCommitId = ulDecorationCommitId * 31 + window_last_done_commit_id( decoration );
 
 	// Static games still need independently changing overlay/cursor/focus state.
-	uint64_t visualState = pFocus->focusWindow->seq;
+	uint64_t visualState = held ? 0 : pFocus->focusWindow->seq;
 	auto appendVisual = [&](uint64_t value) { visualState = visualState * 31 + value; };
-	appendVisual(pFocus->focusWindow->opacity);
+	if ( highlight ) appendVisual( highlight->serial );
+	appendVisual(held ? 0 : pFocus->focusWindow->opacity);
 	// A native window painted as a tree shows its other surfaces' frames too (a game presenting
 	// to a client surface that is not the content, a GDI launcher over its content).
-	if (pFocus->focusWindow->type == steamcompmgr_win_type_t::XDG)
+	if (!held && pFocus->focusWindow->type == steamcompmgr_win_type_t::XDG)
 		appendVisual(pFocus->focusWindow->xdg().ulTreeCommits);
 	if (pFocus->overlayWindow) {
 		appendVisual(pFocus->overlayWindow->seq);
@@ -3656,7 +3756,8 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 	// AGS diagnostic: the exact last-done main-layer commit used by paint_window.
 	// present_time is set by commit_t::Signal on fence-ready, not physical display.
 	gamescope::Rc<commit_t> agsContentCommit;
-	if (pFocus->focusWindow) get_window_last_done_commit(pFocus->focusWindow, agsContentCommit);
+	if (held) agsContentCommit = pFocus->HeldCommits[HELD_COMMIT_BASE];
+	else get_window_last_done_commit(pFocus->focusWindow, agsContentCommit);
 	s_pPipewireBuffer->content_commit_id = agsContentCommit ? agsContentCommit->commitID : 0;
 	// Present time only on the first export of a game commit; cursor, overlay or a new
 	// consumer re-export of the same commit carries none. Commit IDs only grow.
@@ -3669,24 +3770,33 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 
 	// Paint the windows we have onto the Pipewire stream.
 	steamcompmgr_win_t *fit = pFocus->overrideWindow;
-	paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &frameInfo, nullptr, 0, 1.0f, fit );
+	if ( held )
+		paint_cached_base_layer( agsContentCommit, pFocus->CachedPlanes[HELD_COMMIT_BASE], &frameInfo, 1.0f, true );
+	else
+		paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &frameInfo, nullptr, 0, 1.0f, fit );
+
+	const bool drawHighlight = highlight && highlight->active();
+	const auto highlightBounds = drawHighlight ? highlight->bounds( pFocus->focusWindow, frameInfo ) : ags_highlight::Rect{};
 
 	// The 10-bit export always carries the picture: SDR layers are mapped into
 	// PQ by the HDR screenshot LUT. The consumer learns which kind the game is.
 	s_pPipewireBuffer->source_hdr = hdrCapture && frameInfo.layers.count() &&
 	    ColorspaceIsHDR(frameInfo.layers.get(0).colorspace);
 
-	// Leave room for the overlay painted below.
-	const int nReservedLayers = ( !ulFocusAppId && pFocus->overlayWindow && pFocus->overlayWindow->opacity ) ? 1 : 0;
+	// Reserve a cursor alongside the launcher layer when both are visible.
+	const bool drawCursor = !bCursorApart && pFocus->inputFocusWindow && pFocus->cursor && ( ShouldDrawCursor() || s_bAgsRemote );
+	const bool drawExtras = !held && !pFocus->focusWindow->isSteamStreamingClient;
+	const int nReservedLayers = int( !ulFocusAppId && pFocus->overlayWindow && pFocus->overlayWindow->opacity )
+		+ ( drawHighlight ? 1 + int( drawCursor ) : 0 );
 
-	if ( !pFocus->focusWindow->isSteamStreamingClient )
+	if ( drawExtras )
 		paint_override_underlays( pFocus, pFocus->focusWindow, &frameInfo, nullptr, nReservedLayers );
 
-	if ( pFocus->overrideWindow && !pFocus->focusWindow->isSteamStreamingClient )
+	if ( pFocus->overrideWindow && drawExtras )
 		paint_window( pFocus, pFocus->overrideWindow, pFocus->focusWindow, &frameInfo, nullptr,
 			PaintWindowFlag::NoFilter | PaintWindowFlag::ClampToOutput, 1.0f, fit );
 
-	if ( !pFocus->focusWindow->isSteamStreamingClient )
+	if ( drawExtras )
 	{
 		for ( steamcompmgr_win_t *decoration : pFocus->decorationWindows )
 		{
@@ -3704,9 +3814,12 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 				( cv_overlay_unmultiplied_alpha ? PaintWindowFlag::CoverageMode : 0 )  );
 	}
 
+	if ( drawHighlight )
+		highlight->paint( frameInfo, highlightBounds, highlight->capture );
+
 	// PipeWire is the remote view; preserve the compositor's cursor semantics.
 	// A remote device has no host cursor: draw it into the picture.
-	if (!bCursorApart && pFocus->inputFocusWindow && pFocus->cursor && ( ShouldDrawCursor() || s_bAgsRemote ))
+	if ( drawCursor )
 		pFocus->cursor->paint(pFocus->inputFocusWindow,
 		    pFocus->focusWindow == pFocus->inputFocusWindow ? fit : nullptr, &frameInfo);
 
@@ -3742,6 +3855,7 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 	s_ulLastUnderlayCommitId = ulUnderlayCommitId;
 	s_ulLastDecorationCommitId = ulDecorationCommitId;
 		s_ulLastVisualState = visualState;
+		if ( highlight ) highlight->captured = drawHighlight;
 		if (fromReady) { s_bReadyCadence = true; s_ulLastReadyExport = captureNow; }
 		if (capturePeriod)
 			s_ulNextCaptureDeadline = s_ulNextCaptureDeadline && s_ulNextCaptureDeadline + capturePeriod > captureNow
@@ -3983,7 +4097,9 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Pai
 	// Leave room for the layers painted after these, so an underlay and a pile of helper windows
 	// cannot push out the Steam overlay or the cursor. The mura plane is not reserved and yields
 	// when the frame is full.
-	int nReservedLayers = 1; // cursor
+	const bool drawHighlight = highlight && highlight->active();
+	const auto highlightBounds = drawHighlight ? highlight->bounds( w, frameInfo ) : ags_highlight::Rect{};
+	int nReservedLayers = 1 + int( drawHighlight ); // cursor and launcher
 	if ( externalOverlay && externalOverlay->opacity && cv_paint_external_overlay_plane )
 		nReservedLayers++;
 	if ( cv_paint_steam_overlay_plane &&
@@ -4091,6 +4207,9 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Pai
 		// We determine whether we are grabbed etc this way.
 		pFocus->cursor->undirty();
 	}
+
+	if ( drawHighlight )
+		highlight->paint( frameInfo, highlightBounds, highlight->display );
 
 	// Draw cursor if we need to
 	if (input && ShouldDrawCursor() && cv_paint_cursor_plane) {
@@ -11297,6 +11416,15 @@ steamcompmgr_main(int argc, char **argv)
 			determine_and_apply_focus( pFocus );
 	}
 
+	if ( const char *path = getenv( "AGS_STREAMSCOPE_HIGHLIGHT_SOCKET" ) )
+	{
+		auto launcher = std::make_unique<Highlight>();
+		if ( launcher->server.start( path ) && g_SteamCompMgrWaiter.AddWaitable( launcher.get() ) )
+			highlight = std::move( launcher );
+		else
+			xwm_log.errorf_errno( "Cannot start launcher highlight socket" );
+	}
+
 	if ( readyPipeFD != -1 )
 	{
 		dprintf( readyPipeFD, "%s %s\n", root_ctx->xwayland_server->get_nested_display_name(), wlserver_get_wl_display_name() );
@@ -12184,6 +12312,11 @@ steamcompmgr_main(int argc, char **argv)
 		vblank = false;
 	}
 
+	if ( highlight )
+	{
+		g_SteamCompMgrWaiter.RemoveWaitable( highlight.get() );
+		highlight.reset();
+	}
 	steamcompmgr_exit();
 }
 

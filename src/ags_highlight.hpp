@@ -19,6 +19,8 @@ namespace ags_highlight
 		double width = 0, height = 0;
 		std::vector<Rect> boxes;
 		bool operator==( const State & ) const = default;
+		Rect map( Rect window, Rect box ) const;
+		bool mismatch( Rect window ) const;
 	};
 
 	bool parse( std::string_view line, State &out );
@@ -44,4 +46,12 @@ namespace ags_highlight
 		bool overflow = false;
 		State current;
 	};
+
+	struct Bitmap
+	{
+		int x, y, width, height;
+		double scale;
+		std::vector<uint32_t> pixels;
+	};
+	Bitmap render( const State &state, Rect window, int width, int height );
 }

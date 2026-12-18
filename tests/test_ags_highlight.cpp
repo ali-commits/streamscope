@@ -20,8 +20,10 @@ static void parser()
 	State state;
 	assert( parse( valid, state ) );
 	State saved = state;
+	assert( parse( valid + std::string(65536 - valid.size(), ' '), state ) );
 	for ( auto bad : { std::string("{}"), valid + "!", valid.substr( 1 ),
-		prefix + "null]}", prefix + R"({"x":"1","y":1,"width":1,"height":1}]})",
+		prefix + "null]}", prefix + box + ",{}]}",
+		std::string(valid).replace(valid.find("60"), 2, "-1"), prefix + R"({"x":"1","y":1,"width":1,"height":1}]})",
 		prefix + R"({"x":1e99,"y":1,"width":1,"height":1}]})",
 		std::string(65536, ' ') + valid, std::string(valid).replace(11, 1, "2"),
 		std::string(valid).replace(valid.find("100"), 3, "0") } )
@@ -83,14 +85,46 @@ static void sockets()
 		assert( server.state().boxes.empty() );
 		close( a );
 		assert( sendLine( b, valid + "\n" ) );
+		assert( !sendLine( b, valid + "\n" ) );
 		close( b );
 		assert( server.dispatch() && server.state().boxes.empty() );
 	}
-	assert( !rmdir( dir ) );
+	assert( lstat( name, &st ) != 0 );
+	{
+		Server server;
+		assert( server.start( name ) );
+		assert( !unlink( name ) && !symlink( "replacement", name ) );
+	}
+	assert( !lstat( name, &st ) && S_ISLNK( st.st_mode ) );
+	assert( !unlink( name ) && !rmdir( dir ) );
+}
+
+static void rendering()
+{
+	State state;
+	assert( parse( valid, state ) );
+	Rect window{ 80, 40, 400, 240 };
+	assert( ( state.map( window, state.boxes[0] ) == Rect{ 120, 100, 240, 90 } ) );
+	assert( !state.mismatch( window ) );
+	assert( state.mismatch( { 0, 0, 100, 800 } ) );
+	auto image = render( state, window, 1920, 1080 );
+	assert( image.scale == 1 );
+	auto pixel = [&]( int x, int y ) {
+		return image.pixels.at( (y - image.y) * image.width + x - image.x );
+	};
+	assert( pixel( 240, 145 ) == 0 ); // text stays visible
+	assert( ( pixel( 240, 100 ) & 255 ) == 255 );
+	assert( ( pixel( 240, 96 ) >> 24 ) > 0 ); // glow
+	assert( ( pixel( 120, 100 ) >> 24 ) < 255 ); // rounded corner
+	assert( render( state, { -500, 0, 100, 80 }, 800, 600 ).pixels.empty() );
+	state.boxes.push_back( { -5, 0, 110, 80 } );
+	auto large = render( state, { 0, 0, 7680, 4320 }, 7680, 4320 );
+	assert( large.scale == 0.25 && large.pixels.size() == 1920 * 1080 );
 }
 
 int main()
 {
 	parser();
+	rendering();
 	sockets();
 }
