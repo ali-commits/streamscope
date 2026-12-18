@@ -3256,11 +3256,10 @@ paint_override_underlays( global_focus_t *pFocus, steamcompmgr_win_t *scaleW, st
 
 // AGS_REMOTE is set: the window is hidden and the picture goes to a remote device. Compositor thread.
 static bool s_bAgsRemote = false;
-// AGS_REMOTE: a ready frame latched in a vblank pass (every FIFO frame) is captured at the end of
-// the pass, after the game's frame callback and presentation feedback. Captured first, the wait
-// came out of the game's next frame and a 4K FIFO game fell to about 30 fps.
-static bool s_bAgsRemoteVBlankPass = false;
-static unsigned s_uAgsRemoteReadyPending = 0;
+// Ready frames latched by handle_done_commit this pass. One capture runs after the done-commit
+// loops, outside their lock, after the game's frame callback and presentation feedback: captured
+// first, the wait came out of the game's next frame and a 4K FIFO game fell to about 30 fps.
+static unsigned s_uAgsReadyPending = 0;
 
 #if HAVE_PIPEWIRE
 static void pick_decoration_windows( focus_t *pFocus );
@@ -8987,13 +8986,9 @@ static gamescope::CommitQueue::SelectionResult handle_done_commit( steamcompmgr_
 	w->commit_queue.erase( w->commit_queue.begin(), selected );
 	w->receivedDoneCommit = true;
 #if HAVE_PIPEWIRE
+	// Never paint here: this runs under listCommitsDoneLock, before other windows' commits are taken.
 	if (ags_capture_on_ready() && pipewire_is_streaming())
-	{
-		if ( s_bAgsRemoteVBlankPass )
-			++s_uAgsRemoteReadyPending;
-		else
-			paint_pipewire( true, 0, 1 );
-	}
+		++s_uAgsReadyPending;
 #endif
 	return gamescope::CommitQueue::SelectionResult::Ready;
 }
@@ -11277,8 +11272,6 @@ steamcompmgr_main(int argc, char **argv)
 		if ( bVRR )
 			vblank = vblank || bVRRCanFlip;
 
-		s_bAgsRemoteVBlankPass = s_bAgsRemote && vblank;
-
 		bool flush_root = false;
 
 		if ( inputCounter != lastPublishedInputCounter )
@@ -11692,13 +11685,15 @@ steamcompmgr_main(int argc, char **argv)
 		}
 
 #if HAVE_PIPEWIRE
-		// AGS_REMOTE: the frame callbacks and presented events are out; capture before this pass paints.
-		s_bAgsRemoteVBlankPass = false;
-		const unsigned readyCount = std::exchange( s_uAgsRemoteReadyPending, 0u );
+		// The frame callbacks and presented events are out; capture the pass's new frames once,
+		// before this pass paints.
+		const unsigned readyCount = std::exchange( s_uAgsReadyPending, 0u );
 		const uint64_t remoteWake = s_bAgsRemote && bIsVBlankFromTimer && !bVRR ? schedule.ulScheduledWakeupPoint : 0;
-		const bool bAgsRemoteAttempted = readyCount && pipewire_is_streaming();
-		if ( bAgsRemoteAttempted )
+		const bool bReadyCaptured = readyCount && pipewire_is_streaming();
+		if ( bReadyCaptured )
 			paint_pipewire( true, remoteWake, readyCount );
+		// AGS_REMOTE skips the vblank fallback after a ready capture; local capture keeps it.
+		const bool bAgsRemoteAttempted = s_bAgsRemote && bReadyCaptured;
 #endif
 
 		//
