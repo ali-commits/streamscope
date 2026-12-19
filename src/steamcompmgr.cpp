@@ -2037,7 +2037,9 @@ struct Highlight final : gamescope::IWaitable
 		return snapshot ? server.state().surface( snapshot->windowW, snapshot->windowH ) : std::nullopt;
 	}
 	uint64_t serial = 0;
-	bool captured = false;
+	ags_highlight::Capture captured{};
+	gamescope::Rc<commit_t> lastCommit;
+	FrameInfo_t::Layer_t lastBase{};
 	struct Cache
 	{
 		ags_highlight::Rect window;
@@ -3685,12 +3687,13 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 
 	// Publish a final clean base if focus disappeared while the stream
 	// showed an outline. Never draw an outline on a held frame.
-	const bool held = pFocus && !pFocus->focusWindow && !ulFocusAppId && highlight &&
-		highlight->captured && pFocus->HeldCommits[HELD_COMMIT_BASE];
+	const uint64_t generation = pipewire_capture_generation();
+	const bool held = pFocus && !pFocus->focusWindow && highlight && highlight->lastCommit &&
+		highlight->captured.matches( generation, ulFocusAppId );
 	if ( !pFocus || ( !pFocus->focusWindow && !held ) )
 		return finish( "focus" );
 
-	const bool bAppIdMatches = !ulFocusAppId || pFocus->focusWindow->appID == ulFocusAppId;
+	const bool bAppIdMatches = held || !ulFocusAppId || pFocus->focusWindow->appID == ulFocusAppId;
 	if ( !bAppIdMatches )
 		return finish( "appid" );
 
@@ -3715,7 +3718,6 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 	static bool s_bReadyCadence = false;
 	static uint64_t s_ulLastReadyExport = 0;
 	static uint64_t s_ulLastVisualState = 0;
-	const uint64_t generation = pipewire_capture_generation();
 	if (generation != s_ulCaptureGeneration)
 	{
 		s_ulCaptureGeneration = generation;
@@ -3747,7 +3749,7 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 			return finish( "deadline" );
 	}
 
-	uint64_t ulFocusCommitId = held ? pFocus->HeldCommits[HELD_COMMIT_BASE]->commitID : window_last_done_commit_id( pFocus->focusWindow );
+	uint64_t ulFocusCommitId = held ? highlight->lastCommit->commitID : window_last_done_commit_id( pFocus->focusWindow );
 	uint64_t ulOverrideCommitId = window_last_done_commit_id( pFocus->overrideWindow );
 	// Combine the underlay and decoration commits so damage to any of them, or a change
 	// in the set itself, pushes a new frame.
@@ -3803,7 +3805,7 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 	// AGS diagnostic: the exact last-done main-layer commit used by paint_window.
 	// present_time is set by commit_t::Signal on fence-ready, not physical display.
 	gamescope::Rc<commit_t> agsContentCommit;
-	if (held) agsContentCommit = pFocus->HeldCommits[HELD_COMMIT_BASE];
+	if (held) agsContentCommit = highlight->lastCommit;
 	else get_window_last_done_commit(pFocus->focusWindow, agsContentCommit);
 	s_pPipewireBuffer->content_commit_id = agsContentCommit ? agsContentCommit->commitID : 0;
 	// Present time only on the first export of a game commit; cursor, overlay or a new
@@ -3819,7 +3821,11 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 	steamcompmgr_win_t *fit = pFocus->overrideWindow;
 	ags_highlight::Rect highlightBounds{};
 	if ( held )
-		paint_cached_base_layer( agsContentCommit, pFocus->CachedPlanes[HELD_COMMIT_BASE], &frameInfo, 1.0f, true );
+	{
+		auto &layer = *frameInfo.layers.push();
+		layer = highlight->lastBase;
+		highlight->captured.refit( uWidth, uHeight, layer.scale.x, layer.scale.y, layer.offset.x, layer.offset.y );
+	}
 	else
 		paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &frameInfo, nullptr, 0, 1.0f, fit,
 			drawHighlight ? &highlightBounds : nullptr );
@@ -3901,7 +3907,13 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 	s_ulLastUnderlayCommitId = ulUnderlayCommitId;
 	s_ulLastDecorationCommitId = ulDecorationCommitId;
 		s_ulLastVisualState = visualState;
-		if ( highlight ) highlight->captured = drawHighlight;
+		if ( highlight )
+		{
+			const bool keep = drawHighlight && agsContentCommit && frameInfo.layers.count();
+			highlight->captured = { generation, ulFocusAppId, int( uWidth ), int( uHeight ) };
+			highlight->lastCommit = keep ? agsContentCommit : nullptr;
+			highlight->lastBase = keep ? frameInfo.layers.get( 0 ) : FrameInfo_t::Layer_t{};
+		}
 		if (fromReady) { s_bReadyCadence = true; s_ulLastReadyExport = captureNow; }
 		if (capturePeriod)
 			s_ulNextCaptureDeadline = s_ulNextCaptureDeadline && s_ulNextCaptureDeadline + capturePeriod > captureNow

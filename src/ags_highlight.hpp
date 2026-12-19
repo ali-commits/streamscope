@@ -61,6 +61,21 @@ namespace ags_highlight
 		State current;
 	};
 
+	// A held base belongs to one PipeWire subscription and app filter.
+	struct Capture
+	{
+		uint64_t generation, app;
+		int width, height;
+		bool matches( uint64_t stream, uint64_t filter ) const { return generation == stream && app == filter; }
+		void refit( int w, int h, float &sx, float &sy, float &x, float &y ) const
+		{
+			sx *= float( width ) / w;
+			sy *= float( height ) / h;
+			x *= float( w ) / width;
+			y *= float( h ) / height;
+		}
+	};
+
 	struct Shift { int x, y; };
 	std::optional<Shift> translation( Rect before, Rect after, int width, int height );
 

@@ -133,6 +133,11 @@ static void sockets()
 
 static void mapping()
 {
+	Capture held{ 1, 42, 1280, 720 };
+	assert( held.matches( 1, 42 ) && !held.matches( 1, 0 ) && !held.matches( 2, 42 ) );
+	float sx = 1.5, sy = 1.5, x = -20, y = 10;
+	held.refit( 640, 360, sx, sy, x, y );
+	assert( sx == 3 && sy == 3 && x == -10 && y == 5 );
 	// 0225. Wine keeps a wide surface but draws a narrower buffer.
 	ags_frame::Reporter reporter;
 	ags_frame::Focus focus;
