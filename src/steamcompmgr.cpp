@@ -2139,7 +2139,7 @@ struct Highlight final : gamescope::IWaitable
 			layer->offset = cache.offset;
 			layer->scale = cache.scale;
 			layer->opacity = 1;
-			layer->zpos = g_zposExternalOverlay;
+			layer->zpos = g_zposHighlight;
 			layer->colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
 			layer->eAlphaBlendingMode = ALPHA_BLENDING_MODE_PREMULTIPLIED;
 			layer->filter = GamescopeUpscaleFilter::LINEAR;
@@ -4188,9 +4188,6 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Pai
 		}
 	}
 
-	if ( drawHighlight )
-		highlight->paint( frameInfo, highlight->server.state().outer( highlightBounds, *sourceRect ), highlight->display );
-
 	// If we have any layers that aren't a cursor or overlay, then we have valid contents for presentation.
 	const bool bValidContents = frameInfo.layers.count() > 0;
 
@@ -4205,6 +4202,9 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Pai
 				update_touch_scaling( &frameInfo );
 		}
 	}
+
+	if ( drawHighlight )
+		highlight->paint( frameInfo, highlight->server.state().outer( highlightBounds, *sourceRect ), highlight->display );
 
 	if ( cv_paint_steam_overlay_plane )
 	{
