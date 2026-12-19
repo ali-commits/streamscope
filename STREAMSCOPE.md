@@ -34,9 +34,11 @@ and 32 valid boxes. Bad boxes are skipped. A malformed line clears the outline.
 ```
 
 Coordinates start at the outer window's top left. Focus changes repaint the
-latest complete state only when the focused surface size matches the outer size or
-the optional client size. For a client-only surface subtract the reported
-client origin before scaling to the painted picture. Disconnect
+latest complete state. Prefer exact outer and client sizes, then a client with
+a menu above it, then the closest aspect ratio within 0.5%. Subtract the
+source origin before scaling. The helper resends on foreground changes.
+Until that update arrives, another window with matching geometry can briefly
+show the old selection. The protocol has no shared window identity. Disconnect
 or an empty list clears it. The title is informational.
 
 The display and PipeWire paint the outline after X11 decorations and before

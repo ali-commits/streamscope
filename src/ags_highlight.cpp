@@ -38,6 +38,24 @@ namespace ags_highlight
 				return Rect{ 0, 0, width, height };
 			if ( client && client->width == w && client->height == h )
 				return client;
+			if ( w <= 0 || h <= 0 || width <= 0 || height <= 0 )
+				return std::nullopt;
+
+			// A decorated X11 surface can include the menu above the client.
+			if ( client && w == client->width && h > client->height && h <= client->height + client->y )
+				return Rect{ client->x, client->y + client->height - h, double(w), double(h) };
+
+			// Allow half a percent for rounding at fractional scales. Use
+			// the closest source aspect so a scaled client keeps its offset.
+			auto error = [w, h]( double sw, double sh ) {
+				return std::abs( ( w * sh ) / ( h * sw ) - 1.0 );
+			};
+			const double outerError = error( width, height );
+			const double clientError = client ? error( client->width, client->height ) : 1.0;
+			if ( clientError < outerError && clientError <= 0.005 )
+				return client;
+			if ( outerError <= 0.005 )
+				return Rect{ 0, 0, width, height };
 		}
 		return std::nullopt;
 	}

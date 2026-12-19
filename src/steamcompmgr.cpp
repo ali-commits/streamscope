@@ -2034,7 +2034,16 @@ struct Highlight final : gamescope::IWaitable
 		if ( server.state().boxes.empty() )
 			return std::nullopt;
 		auto snapshot = ags_snapshot_focus( focus );
-		return snapshot ? server.state().surface( snapshot->windowW, snapshot->windowH ) : std::nullopt;
+		if ( !snapshot )
+			return std::nullopt;
+		auto rect = server.state().surface( snapshot->windowW, snapshot->windowH );
+		static bool warned = false;
+		if ( !rect && !warned )
+		{
+			xwm_log.warnf( "Skipping launcher highlight for incompatible focus dimensions" );
+			warned = true;
+		}
+		return rect;
 	}
 	uint64_t serial = 0;
 	ags_highlight::Capture captured{};

@@ -28,6 +28,11 @@ static void parser()
 	auto outer = decorated.outer( { 10, 20, 392, 206 }, *client );
 	assert( ( decorated.map( outer, decorated.boxes.front() ) == Rect{ 7.5, 6.5, 2, 2.5 } ) );
 	assert( decorated.surface( 790, 445 )->y == 0 );
+	assert( decorated.surface( 1581, 890 )->y == 0 );
+	assert( decorated.surface( 1568, 825 ) == client );
+	assert( decorated.surface( 784, 430 )->y == 12 );
+	assert( !decorated.surface( 1920, 1200 ) );
+	assert( !decorated.surface( 0, 0 ) );
 	State saved = state;
 	assert( parse( valid + std::string(65536 - valid.size(), ' '), state ) );
 	for ( auto bad : { std::string("{}"), valid + "!", valid.substr( 1 ),
@@ -101,7 +106,7 @@ static void sockets()
 			return e.focus && server.focus( *e.focus );
 		};
 		assert( focus( 41 ) && server.matches( 100, 80 ) );
-		assert( !focus( 41 ) && !server.matches( 200, 160 ) );
+		assert( !focus( 41 ) && server.matches( 200, 160 ) );
 		assert( !sendLine( a, valid ) );
 		assert( focus( 42 ) && !server.matches( 100, 81 ) );
 		assert( !sendLine( a, "\n" ) && server.matches( 100, 80 ) );
