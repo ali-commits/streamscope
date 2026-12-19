@@ -1999,7 +1999,7 @@ void CVulkanCmdBuffer::prepareSrcImage(CVulkanTexture *image)
 			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
 			.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
 			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED,
+			.oldLayout = image->m_bHostSampled ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PREINITIALIZED,
 			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
 			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -2009,6 +2009,7 @@ void CVulkanCmdBuffer::prepareSrcImage(CVulkanTexture *image)
 		m_device->vk.CmdPipelineBarrier( m_cmdBuffer, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			0, 0, nullptr, 0, nullptr, 1, &barrier );
 		image->m_bHostWritten = false;
+		image->m_bHostSampled = true;
 	}
 	else
 		result.first->second.needsImport = image->externalImage();

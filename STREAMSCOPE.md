@@ -48,7 +48,8 @@ Use an all-layers screenshot to include the outline.
 
 The build uses yyjson for strict parsing. Streamscope rasterizes a cropped
 outline into a cached linear Vulkan texture. Whole-pixel moves of an unclipped
-single box reuse it. Empty selections add no layer. See
+single box reuse it. Other changes can rewrite an idle texture that fits
+once GPU and scanout references have gone. Empty selections add no layer. See
 `tests/test_ags_highlight.cpp` for socket, focus, mapping and pixel tests.
 
 ## Game identity

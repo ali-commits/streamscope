@@ -2046,7 +2046,15 @@ struct Highlight final : gamescope::IWaitable
 		std::optional<ags_highlight::Rect> single;
 		int width, height;
 		vec2_t offset, scale;
-		gamescope::OwningRc<CVulkanTexture> texture;
+		gamescope::OwningRc<CVulkanTexture> texture, spare;
+
+		void invalidate()
+		{
+			if ( texture )
+				spare = std::move( texture );
+			window = {};
+			single.reset();
+		}
 
 		void update( const ags_highlight::State &state )
 		{
@@ -2061,7 +2069,7 @@ struct Highlight final : gamescope::IWaitable
 					return;
 				}
 			}
-			*this = {};
+			invalidate();
 		}
 	} display{}, capture{};
 
@@ -2093,7 +2101,7 @@ struct Highlight final : gamescope::IWaitable
 				xwm_log.warnf( "Launcher highlight aspect differs from focus, scaling to the painted window" );
 				warned = true;
 			}
-			cache = {};
+			cache.invalidate();
 			cache.window = window;
 			cache.width = width;
 			cache.height = height;
@@ -2102,7 +2110,7 @@ struct Highlight final : gamescope::IWaitable
 			auto image = ags_highlight::render( server.state(), window, width, height );
 			if ( image.pixels.empty() )
 				return;
-			// Write an immutable, coherent image. The usual bits uploader waits
+			// Write an idle coherent image. The usual bits uploader waits
 			// for the GPU, and its shared staging buffer can wait again on wrap.
 			CVulkanTexture::createFlags flags;
 			flags.bSampled = flags.bMappable = flags.bHostWritten = true;
@@ -2113,7 +2121,16 @@ struct Highlight final : gamescope::IWaitable
 				cache.texture = new CVulkanTexture();
 				return cache.texture->BInit( image.width, image.height, 1, DRM_FORMAT_ARGB8888, flags );
 			};
-			if ( !allocate() )
+			// IsInUse covers GPU references and scanout. Never wait for either.
+			if ( cache.spare && !cache.spare->IsInUse() &&
+				cache.spare->width() >= uint32_t( image.width ) && cache.spare->height() >= uint32_t( image.height ) )
+			{
+				cache.texture = std::move( cache.spare );
+				cache.texture->MarkHostRewrite();
+				if ( cache.texture->width() != uint32_t( image.width ) || cache.texture->height() != uint32_t( image.height ) )
+					memset( cache.texture->mappedData(), 0, size_t( cache.texture->rowPitch() ) * cache.texture->height() );
+			}
+			else if ( !allocate() )
 			{
 				const bool retry = flags.bFlippable;
 				flags.bFlippable = false;

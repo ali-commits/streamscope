@@ -153,7 +153,7 @@ public:
 
 		bool bFlippable : 1;
 		bool bMappable : 1;
-		bool bHostWritten : 1 = false; // immutable linear image populated before first use
+		bool bHostWritten : 1 = false; // coherent linear image populated before sampling
 		bool bSampled : 1;
 		bool bStorage : 1;
 		bool bTransferSrc : 1;
@@ -174,6 +174,8 @@ public:
 	uint32_t DecRef();
 
 	bool IsInUse();
+	// Only for a coherent host-written image after all consumers released it.
+	void MarkHostRewrite() { m_bHostWritten = true; }
 
 	inline VkImageView view( bool linear ) { return linear ? m_linearView : m_srgbView; }
 	inline VkImageView linearView() { return m_linearView; }
@@ -222,7 +224,7 @@ public:
 
 private:
 	friend class CVulkanCmdBuffer;
-	bool m_bHostWritten = false;
+	bool m_bHostWritten = false, m_bHostSampled = false;
 	bool m_bInitialized = false;
 	bool m_bExternal = false;
 	bool m_bTransferSrc = false;
