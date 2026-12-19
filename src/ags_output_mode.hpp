@@ -6,6 +6,16 @@
 
 namespace ags_output
 {
+	// An expired or superseded request must never release capture onto
+	// a node that has not confirmed its format yet.
+	enum class Ack { Wait, Reply, Refuse };
+	constexpr Ack acknowledgement(bool settled, bool expired, bool superseded)
+	{
+		if (settled)
+			return Ack::Reply;
+		return expired || superseded ? Ack::Refuse : Ack::Wait;
+	}
+
 	struct Mode
 	{
 		uint32_t width, height;

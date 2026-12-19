@@ -8070,16 +8070,21 @@ static void ags_output_ack_flush( bool force )
 	settled = ack.ticket == 0 || pipewire_output_settled( ack.ticket );
 #endif
 	const bool late = std::chrono::steady_clock::now() >= ack.deadline;
-	if ( !settled && !late && !force )
+	const auto decision = ags_output::acknowledgement( settled, late, force );
+	if ( decision == ags_output::Ack::Wait )
 		return;
-	if ( !settled )
-		xwm_log.errorf( "AGS_OUTPUT_MODE seq %u acknowledged before PipeWire took the new size", ack.seq );
+	const char *reason = ack.reason;
+	if ( decision == ags_output::Ack::Refuse )
+	{
+		reason = "pipewire";
+		xwm_log.errorf( "AGS_OUTPUT_MODE seq %u refused before PipeWire took the new size", ack.seq );
+	}
 	ags_ready::emit( "output-mode seq=%u width=%u height=%u refresh=%d hdr=%u result=%s%s\n",
 	                 ack.seq, ack.mode.width, ack.mode.height, gamescope::ConvertmHzToHz( ack.mode.refresh_mhz ),
-	                 ack.mode.hdr, ack.reason ? "refused:" : "applied", ack.reason ? ack.reason : "" );
+	                 ack.mode.hdr, reason ? "refused:" : "applied", reason ? reason : "" );
 	ags_ready::emit_remote( "output-mode seq=%u width=%u height=%u refresh=%d hdr=%u result=%s%s\n",
 	                        ack.seq, ack.mode.width, ack.mode.height, gamescope::ConvertmHzToHz( ack.mode.refresh_mhz ),
-	                        ack.mode.hdr, ack.reason ? "refused:" : "applied", ack.reason ? ack.reason : "" );
+	                        ack.mode.hdr, reason ? "refused:" : "applied", reason ? reason : "" );
 	s_agsOutputAck.reset();
 }
 
