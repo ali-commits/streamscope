@@ -11416,10 +11416,10 @@ steamcompmgr_main(int argc, char **argv)
 			determine_and_apply_focus( pFocus );
 	}
 
-	if ( const char *path = getenv( "AGS_STREAMSCOPE_HIGHLIGHT_SOCKET" ) )
+	if ( const char *path = getenv( "AGS_STREAMSCOPE_HIGHLIGHT_SOCKET" ); path && ags_follow::content_enabled() )
 	{
 		auto launcher = std::make_unique<Highlight>();
-		if ( launcher->server.start( path ) && g_SteamCompMgrWaiter.AddWaitable( launcher.get() ) )
+		if ( launcher->server.start( getenv( "AGS_STREAMSCOPE" ), path ) && g_SteamCompMgrWaiter.AddWaitable( launcher.get() ) )
 			highlight = std::move( launcher );
 		else
 			xwm_log.errorf_errno( "Cannot start launcher highlight socket" );

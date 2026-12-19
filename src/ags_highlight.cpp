@@ -4,6 +4,9 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <fcntl.h>
+#include <linux/openat2.h>
+#include <sys/syscall.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -59,18 +62,18 @@ namespace ags_highlight
 		return true;
 	}
 
-	static bool sameSocket( const char *path, const struct stat &original )
+	static bool sameSocket( int directory, const char *path, const struct stat &original )
 	{
 		struct stat now;
-		return lstat( path, &now ) == 0 && S_ISSOCK( now.st_mode ) &&
+		return fstatat( directory, path, &now, AT_SYMLINK_NOFOLLOW ) == 0 && S_ISSOCK( now.st_mode ) &&
 		       now.st_dev == original.st_dev && now.st_ino == original.st_ino;
 	}
 
 	Server::~Server()
 	{
-		if ( !path.empty() && sameSocket( path.c_str(), bound ) )
-			unlink( path.c_str() );
-		for ( int fd : { client, listener, poller } )
+		if ( !path.empty() && sameSocket( directory, path.c_str(), bound ) )
+			unlinkat( directory, path.c_str(), 0 );
+		for ( int fd : { client, listener, poller, directory } )
 			if ( fd >= 0 )
 				close( fd );
 	}
@@ -81,38 +84,64 @@ namespace ags_highlight
 		return epoll_ctl( poller, EPOLL_CTL_ADD, fd, &event ) == 0;
 	}
 
-	bool Server::start( const char *name )
+	bool Server::start( const char *managed, const char *name )
 	{
 		sockaddr_un address = {};
 		address.sun_family = AF_UNIX;
-		if ( !*name || strlen( name ) >= sizeof( address.sun_path ) )
+		if ( !managed || strcmp( managed, "1" ) || !name || !*name || strlen( name ) >= sizeof( address.sun_path ) )
 		{
 			errno = EINVAL;
 			return false;
 		}
-		strcpy( address.sun_path, name );
+		// MyGS creates the session directory. Pin it for lookup, bind and cleanup.
+		const std::string full( name );
+		const auto slash = full.rfind( '/' );
+		const auto parent = slash == std::string::npos ? "./" : full.substr( 0, slash + 1 );
+		const auto leaf = full.substr( slash + 1 );
+		const open_how how = { .flags = O_PATH | O_DIRECTORY | O_CLOEXEC, .mode = 0, .resolve = RESOLVE_NO_SYMLINKS };
+		directory = syscall( SYS_openat2, AT_FDCWD, parent.c_str(), &how, sizeof( how ) );
+		struct stat dir;
+		if ( directory < 0 || fstat( directory, &dir ) )
+			return false;
+		if ( dir.st_uid != geteuid() || ( dir.st_mode & 07777 ) != 0700 || leaf.empty() || leaf == "." || leaf == ".." )
+		{
+			errno = EACCES;
+			return false;
+		}
+		const std::string pinned = "/proc/self/fd/" + std::to_string( directory ) + "/" + leaf;
+		if ( pinned.size() >= sizeof( address.sun_path ) )
+		{
+			errno = ENAMETOOLONG;
+			return false;
+		}
+		strcpy( address.sun_path, pinned.c_str() );
 		poller = epoll_create1( EPOLL_CLOEXEC );
 		listener = socket( AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0 );
-		if ( poller < 0 || listener < 0 )
+		if ( poller < 0 || listener < 0 || fchmod( listener, 0600 ) )
 			return false;
 
 		auto addr = reinterpret_cast<sockaddr *>( &address );
 		if ( bind( listener, addr, sizeof( address ) ) < 0 )
 		{
 			struct stat old;
-			if ( errno != EADDRINUSE || lstat( name, &old ) || !S_ISSOCK( old.st_mode ) || old.st_uid != geteuid() )
+			if ( errno != EADDRINUSE || fstatat( directory, leaf.c_str(), &old, AT_SYMLINK_NOFOLLOW ) || !S_ISSOCK( old.st_mode ) || old.st_uid != geteuid() )
 				return false;
 			int probe = socket( AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0 );
 			if ( probe < 0 )
 				return false;
 			bool stale = connect( probe, addr, sizeof( address ) ) < 0 && errno == ECONNREFUSED;
 			close( probe );
-			if ( !stale || !sameSocket( name, old ) || unlink( name ) || bind( listener, addr, sizeof( address ) ) )
+			if ( !stale || !sameSocket( directory, leaf.c_str(), old ) || unlinkat( directory, leaf.c_str(), 0 ) || bind( listener, addr, sizeof( address ) ) )
 				return false;
 		}
-		if ( lstat( name, &bound ) || !S_ISSOCK( bound.st_mode ) )
+		if ( fstatat( directory, leaf.c_str(), &bound, AT_SYMLINK_NOFOLLOW ) || !S_ISSOCK( bound.st_mode ) )
 			return false;
-		path = name;
+		path = leaf;
+		if ( bound.st_uid != geteuid() || ( bound.st_mode & 07777 ) != 0600 )
+		{
+			errno = EACCES;
+			return false;
+		}
 		return listen( listener, 4 ) == 0 && watch( listener );
 	}
 

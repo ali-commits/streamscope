@@ -32,7 +32,7 @@ namespace ags_highlight
 		Server() = default;
 		Server( const Server & ) = delete;
 		~Server();
-		bool start( const char *path );
+		bool start( const char *managed, const char *path );
 		int fd() const { return poller; }
 		bool dispatch();
 		const State &state() const { return current; }
@@ -40,7 +40,7 @@ namespace ags_highlight
 	private:
 		bool watch( int fd );
 		void replace( int fd );
-		int poller = -1, listener = -1, client = -1;
+		int directory = -1, poller = -1, listener = -1, client = -1;
 		std::string path, line;
 		struct stat bound = {};
 		bool overflow = false;
