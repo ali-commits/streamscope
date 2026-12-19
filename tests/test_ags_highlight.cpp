@@ -165,7 +165,16 @@ static void rendering()
 	assert( ( state.map( window, state.boxes[0] ) == Rect{ 120, 100, 240, 90 } ) );
 	assert( !state.mismatch( window ) );
 	assert( state.mismatch( { 0, 0, 100, 800 } ) );
+	Rect before = state.map( window, state.boxes.front() );
+	Rect next{ 100, 140, 240, 90 };
+	auto shift = translation( before, next, 1920, 1080 );
+	assert( shift && shift->x == -20 && shift->y == 40 );
+	assert( !translation( before, { 100.5, 140, 240, 90 }, 1920, 1080 ) );
+	assert( !translation( before, { 100, 140, 242, 90 }, 1920, 1080 ) );
+	assert( !translation( before, { 2, 140, 240, 90 }, 1920, 1080 ) );
 	auto image = render( state, window, 1920, 1080 );
+	auto moved = render( state, { 60, 80, 400, 240 }, 1920, 1080 );
+	assert( moved.pixels == image.pixels && moved.x == image.x + shift->x && moved.y == image.y + shift->y );
 	assert( image.scale == 1 );
 	auto pixel = [&]( int x, int y ) {
 		return image.pixels.at( (y - image.y) * image.width + x - image.x );

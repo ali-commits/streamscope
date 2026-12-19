@@ -2034,9 +2034,26 @@ struct Highlight final : gamescope::IWaitable
 	struct Cache
 	{
 		ags_highlight::Rect window;
+		std::optional<ags_highlight::Rect> single;
 		int width, height;
 		vec2_t offset, scale;
 		gamescope::OwningRc<CVulkanTexture> texture;
+
+		void update( const ags_highlight::State &state )
+		{
+			if ( texture && single && state.boxes.size() == 1 )
+			{
+				auto next = state.map( window, state.boxes.front() );
+				if ( auto shift = ags_highlight::translation( *single, next, width, height ) )
+				{
+					offset.x -= shift->x;
+					offset.y -= shift->y;
+					single = next;
+					return;
+				}
+			}
+			*this = {};
+		}
 	} display{}, capture{};
 
 	int GetFD() override { return server.fd(); }
@@ -2048,8 +2065,8 @@ struct Highlight final : gamescope::IWaitable
 
 	void damage()
 	{
-		display = {};
-		capture = {};
+		display.update( server.state() );
+		capture.update( server.state() );
 		++serial;
 		hasRepaint = hasRepaintNonBasePlane = true;
 	}
@@ -2071,6 +2088,8 @@ struct Highlight final : gamescope::IWaitable
 			cache.window = window;
 			cache.width = width;
 			cache.height = height;
+			if ( server.state().boxes.size() == 1 )
+				cache.single = server.state().map( window, server.state().boxes.front() );
 			auto image = ags_highlight::render( server.state(), window, width, height );
 			if ( image.pixels.empty() )
 				return;

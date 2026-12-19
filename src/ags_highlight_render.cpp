@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 
-
 namespace ags_highlight
 {
 	Rect State::map( Rect window, Rect box ) const
@@ -16,6 +15,21 @@ namespace ags_highlight
 	{
 		double ratio = window.width * height / ( window.height * width );
 		return ratio > 2 || ratio < 0.5;
+	}
+
+	// Only a whole-pixel move of an unclipped box preserves the raster.
+	std::optional<Shift> translation( Rect before, Rect after, int width, int height )
+	{
+		const double pad = 7 * std::max( 0.75, height / 1080.0 );
+		auto fits = [&]( Rect r ) {
+			return r.x >= pad && r.y >= pad && r.x + r.width + pad <= width && r.y + r.height + pad <= height;
+		};
+		if ( before.width != after.width || before.height != after.height || !fits( before ) || !fits( after ) )
+			return std::nullopt;
+		const double dx = after.x - before.x, dy = after.y - before.y;
+		if ( std::abs( dx - std::round( dx ) ) > 1e-6 || std::abs( dy - std::round( dy ) ) > 1e-6 )
+			return std::nullopt;
+		return Shift{ int( std::round( dx ) ), int( std::round( dy ) ) };
 	}
 
 	// Signed distance to the rounded edge in texture pixels. Skip the hollow

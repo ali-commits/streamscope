@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -56,6 +57,9 @@ namespace ags_highlight
 		uint64_t focusSeq = 0;
 		State current;
 	};
+
+	struct Shift { int x, y; };
+	std::optional<Shift> translation( Rect before, Rect after, int width, int height );
 
 	struct Bitmap
 	{
