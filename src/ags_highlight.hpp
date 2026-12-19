@@ -26,6 +26,9 @@ namespace ags_highlight
 	{
 		double width = 0, height = 0;
 		std::vector<Rect> boxes;
+		std::optional<Rect> client;
+		std::optional<Rect> surface( int w, int h ) const;
+		Rect outer( Rect painted, Rect source ) const;
 		bool operator==( const State & ) const = default;
 		Rect map( Rect window, Rect box ) const;
 		bool mismatch( Rect window ) const;
@@ -44,7 +47,7 @@ namespace ags_highlight
 		int fd() const { return poller; }
 		bool dispatch();
 		bool focus( uint64_t seq );
-		bool matches( int w, int h ) const { return !current.boxes.empty() && w == current.width && h == current.height; }
+		bool matches( int w, int h ) const { return current.surface( w, h ).has_value(); }
 		const State &state() const { return current; }
 
 	private:

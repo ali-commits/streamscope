@@ -21,6 +21,13 @@ static void parser()
 {
 	State state;
 	assert( parse( valid, state ) );
+	State decorated;
+	assert( parse( R"({"version":1,"window":{"title":"Fixture","width":790,"height":445,"client":{"x":3,"y":30,"width":784,"height":412}},"boxes":[{"kind":"target","x":-2,"y":3,"width":4,"height":5}]})", decorated ) );
+	auto client = decorated.surface( 784, 412 );
+	assert( client && !decorated.surface( 784, 445 ) );
+	auto outer = decorated.outer( { 10, 20, 392, 206 }, *client );
+	assert( ( decorated.map( outer, decorated.boxes.front() ) == Rect{ 7.5, 6.5, 2, 2.5 } ) );
+	assert( decorated.surface( 790, 445 )->y == 0 );
 	State saved = state;
 	assert( parse( valid + std::string(65536 - valid.size(), ' '), state ) );
 	for ( auto bad : { std::string("{}"), valid + "!", valid.substr( 1 ),

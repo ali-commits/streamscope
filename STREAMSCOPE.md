@@ -30,11 +30,13 @@ client replaces the previous one. Send one JSON object per line, up to 64 KiB
 and 32 boxes.
 
 ```json
-{"version":1,"window":{"title":"Launcher","width":800,"height":450},"boxes":[{"kind":"target","x":78,"y":158,"width":304,"height":58}]}
+{"version":1,"window":{"title":"Launcher","width":800,"height":450,"client":{"x":3,"y":30,"width":794,"height":417}},"boxes":[{"kind":"target","x":78,"y":158,"width":304,"height":58}]}
 ```
 
 Coordinates start at the outer window's top left. Focus changes repaint the
-latest complete state only when the focused surface size matches. Disconnect
+latest complete state only when the focused surface size matches the outer size or
+the optional client size. For a client-only surface subtract the reported
+client origin before scaling to the painted picture. Disconnect
 or an empty list clears it. The title is informational.
 
 The display and PipeWire paint the outline after X11 decorations and before

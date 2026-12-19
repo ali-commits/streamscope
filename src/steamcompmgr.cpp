@@ -2029,12 +2029,12 @@ static std::optional<ags_frame::Focus> ags_snapshot_focus( global_focus_t *pFocu
 struct Highlight final : gamescope::IWaitable
 {
 	ags_highlight::Server server;
-	bool matches( global_focus_t *focus )
+	std::optional<ags_highlight::Rect> source( global_focus_t *focus )
 	{
 		if ( server.state().boxes.empty() )
-			return false;
+			return std::nullopt;
 		auto snapshot = ags_snapshot_focus( focus );
-		return snapshot && server.matches( snapshot->windowW, snapshot->windowH );
+		return snapshot ? server.state().surface( snapshot->windowW, snapshot->windowH ) : std::nullopt;
 	}
 	uint64_t serial = 0;
 	bool captured = false;
@@ -3760,7 +3760,8 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 	// Static games still need independently changing overlay/cursor/focus state.
 	uint64_t visualState = held ? 0 : pFocus->focusWindow->seq;
 	auto appendVisual = [&](uint64_t value) { visualState = visualState * 31 + value; };
-	const bool drawHighlight = highlight && !held && highlight->matches( pFocus );
+	const auto sourceRect = highlight && !held ? highlight->source( pFocus ) : std::nullopt;
+	const bool drawHighlight = sourceRect.has_value();
 	if ( drawHighlight ) appendVisual( highlight->serial );
 	appendVisual(held ? 0 : pFocus->focusWindow->opacity);
 	// A native window painted as a tree shows its other surfaces' frames too (a game presenting
@@ -3852,7 +3853,7 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 	}
 
 	if ( drawHighlight )
-		highlight->paint( frameInfo, highlightBounds, highlight->capture );
+		highlight->paint( frameInfo, highlight->server.state().outer( highlightBounds, *sourceRect ), highlight->capture );
 
 	if ( !ulFocusAppId && pFocus->overlayWindow && pFocus->overlayWindow->opacity )
 	{
@@ -4043,7 +4044,8 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Pai
 	// If the window we'd paint as the base layer is the streaming client,
 	// find the video underlay and put it up first in the scenegraph
 	// A new focus can paint before ags_after_paint publishes its sequence.
-	const bool drawHighlight = highlight && w && w == pFocus->focusWindow && highlight->matches( pFocus );
+	const auto sourceRect = highlight && w && w == pFocus->focusWindow ? highlight->source( pFocus ) : std::nullopt;
+	const bool drawHighlight = sourceRect.has_value();
 	ags_highlight::Rect highlightBounds{};
 	bool agsGameFrame = false;
 	if ( cv_paint_primary_plane )
@@ -4185,7 +4187,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Pai
 	}
 
 	if ( drawHighlight )
-		highlight->paint( frameInfo, highlightBounds, highlight->display );
+		highlight->paint( frameInfo, highlight->server.state().outer( highlightBounds, *sourceRect ), highlight->display );
 
 	// If we have any layers that aren't a cursor or overlay, then we have valid contents for presentation.
 	const bool bValidContents = frameInfo.layers.count() > 0;

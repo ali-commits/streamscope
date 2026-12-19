@@ -30,6 +30,24 @@ namespace ags_highlight
 		       number( object, "height", height ) && height >= 1;
 	}
 
+	std::optional<Rect> State::surface( int w, int h ) const
+	{
+		if ( !boxes.empty() )
+		{
+			if ( width == w && height == h )
+				return Rect{ 0, 0, width, height };
+			if ( client && client->width == w && client->height == h )
+				return client;
+		}
+		return std::nullopt;
+	}
+
+	Rect State::outer( Rect painted, Rect source ) const
+	{
+		const double sx = painted.width / source.width, sy = painted.height / source.height;
+		return { painted.x - source.x * sx, painted.y - source.y * sy, width * sx, height * sy };
+	}
+
 	bool parse( std::string_view line, State &out )
 	{
 		if ( line.empty() || line.size() > maxLine )
@@ -48,6 +66,10 @@ namespace ags_highlight
 		State next;
 		if ( yyjson_arr_size( boxes ) && !size( yyjson_obj_get( root, "window" ), next.width, next.height ) )
 			return false;
+		Rect area;
+		auto client = yyjson_obj_get( yyjson_obj_get( root, "window" ), "client" );
+		if ( number( client, "x", area.x ) && number( client, "y", area.y ) && size( client, area.width, area.height ) )
+			next.client = area;
 		size_t i, count;
 		yyjson_val *item;
 		yyjson_arr_foreach( boxes, i, count, item )
