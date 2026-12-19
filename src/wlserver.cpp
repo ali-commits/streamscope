@@ -50,6 +50,7 @@
 #include <wlr/types/wlr_pointer_constraints_v1.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_viewporter.h>
 #include <wlr/util/region.h>
@@ -2832,6 +2833,11 @@ bool wlserver_init( void ) {
 	wl_signal_add(&wlserver.constraints->events.new_constraint, &wlserver.new_pointer_constraint);
 
 	wlr_data_device_manager_create(wlserver.display);
+
+	// AGS: without data control, Wine's Wayland driver refuses explorer's clipboard window; the
+	// thread's exit can close the Wine desktop during start-up (no foreground, no pad navigation).
+	if ( !wlr_data_control_manager_v1_create( wlserver.display ) )
+		wl_log.errorf( "Unable to create the data control interface" );
 
 	// AGS: Wine's Wayland driver refuses to start without these two.
 	if ( !wlr_subcompositor_create( wlserver.display ) || !wlr_viewporter_create( wlserver.display ) )
