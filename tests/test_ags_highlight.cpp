@@ -27,10 +27,13 @@ static void parser()
 	assert( client && !decorated.surface( 784, 445 ) );
 	auto outer = decorated.outer( { 10, 20, 392, 206 }, *client );
 	assert( ( decorated.map( outer, decorated.boxes.front() ) == Rect{ 7.5, 6.5, 2, 2.5 } ) );
-	assert( decorated.surface( 790, 445 )->y == 0 );
-	assert( decorated.surface( 1581, 890 )->y == 0 );
+	auto exact = decorated.surface( 790, 445 );
+	assert( exact.has_value() && exact->y == 0 );
+	auto scaled = decorated.surface( 1581, 890 );
+	assert( scaled.has_value() && scaled->y == 0 );
 	assert( decorated.surface( 1568, 825 ) == client );
-	assert( decorated.surface( 784, 430 )->y == 12 );
+	auto menu = decorated.surface( 784, 430 );
+	assert( menu.has_value() && menu->y == 12 );
 	assert( !decorated.surface( 1920, 1200 ) );
 	assert( !decorated.surface( 0, 0 ) );
 	State saved = state;
