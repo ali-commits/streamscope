@@ -2133,6 +2133,8 @@ struct Highlight final : gamescope::IWaitable
 		if ( auto layer = frame.layers.push() )
 		{
 			frame.bCompositeHighlight = !cache.texture->GetBackendFb();
+			layer->ctm = nullptr;
+			layer->hdr_metadata_blob = nullptr;
 			layer->tex = cache.texture;
 			layer->offset = cache.offset;
 			layer->scale = cache.scale;
