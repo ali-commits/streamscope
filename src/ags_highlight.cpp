@@ -155,6 +155,19 @@ namespace ags_highlight
 		current = {};
 	}
 
+	// Version 1 carries no compositor ID. Bind complete messages to the
+	// reported focus and discard a line spanning a change of window.
+	bool Server::focus( uint64_t seq )
+	{
+		if ( focusSeq == seq )
+			return false;
+		focusSeq = seq;
+		overflow |= !line.empty();
+		const bool changed = !current.boxes.empty();
+		current = {};
+		return changed;
+	}
+
 	bool Server::dispatch()
 	{
 		State before = current;
@@ -186,7 +199,7 @@ namespace ags_highlight
 			{
 				if ( buffer[j] == '\n' )
 				{
-					if ( !overflow )
+					if ( focusSeq && !overflow )
 						parse( line, current );
 					line.clear();
 					overflow = false;

@@ -1,5 +1,6 @@
 #undef NDEBUG
 #include <cassert>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -7,6 +8,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include "../src/ags_highlight.hpp"
+#include "../src/ags_frame.hpp"
 
 using namespace ags_highlight;
 
@@ -85,8 +87,27 @@ static void sockets()
 			return server.dispatch();
 		};
 		int a = connectClient();
+		assert( !sendLine( a, valid + "\n" ) && server.state().boxes.empty() );
+		ags_frame::Reporter reporter;
+		auto focus = [&]( uint64_t seq ) {
+			std::optional<ags_frame::Focus> snapshot;
+			if ( seq )
+				snapshot.emplace().seq = seq;
+			const auto e = reporter.step( snapshot, {}, {} );
+			return e.focus && server.focus( *e.focus );
+		};
+		assert( !focus( 41 ) );
 		assert( !sendLine( a, valid ) );
 		assert( sendLine( a, "\ninvalid\n" ) && server.state().boxes.size() == 1 );
+		assert( server.matches( 41 ) && !server.matches( 42 ) );
+		assert( !focus( 41 ) && server.matches( 41 ) );
+		assert( !sendLine( a, valid ) );
+		assert( focus( 42 ) && !server.matches( 42 ) && !server.matches( 41 ) );
+		assert( !sendLine( a, "\n" ) && server.state().boxes.empty() );
+		assert( sendLine( a, valid + "\n" ) && server.matches( 42 ) );
+		assert( focus( 0 ) && server.state().boxes.empty() );
+		assert( !focus( 42 ) && !server.matches( 42 ) );
+		assert( sendLine( a, valid + "\n" ) );
 		assert( sendLine( a, clearLine + "\n" ) && server.state().boxes.empty() );
 		for ( int i = 0; i < 9; ++i )
 			assert( !sendLine( a, std::string(8192, ' ') ) );
@@ -108,6 +129,32 @@ static void sockets()
 	}
 	assert( !lstat( name, &st ) && S_ISLNK( st.st_mode ) );
 	assert( !unlink( name ) && !rmdir( dir ) );
+}
+
+static void mapping()
+{
+	// 0225. Wine keeps a wide surface but draws a narrower buffer.
+	ags_frame::Reporter reporter;
+	ags_frame::Focus focus;
+	focus.seq = 17;
+	focus.windowW = 2560;
+	focus.windowH = 1080;
+	focus.drawnW = 1920;
+	focus.drawnH = 1080;
+	ags_frame::Inputs in{ false, true, 2560, 1080, 0 };
+	assert( !reporter.step( focus, {}, in ).followContent );
+	in.now = ags_follow::k_ulHoldNs;
+	auto picture = reporter.step( focus, {}, in ).followContent;
+	assert( picture && picture->width == 1920 && picture->height == 1080 );
+	State state{ 960, 540, { { 50, 80, 200, 60 } } };
+	const Rect box = state.boxes[0];
+	auto local = paintedRect( picture->width, picture->height, 0, 0, 1, 1 );
+	assert( (state.map( local, box ) == Rect{ 100, 160, 400, 120 }) );
+	// 1280x720 capture, then a centred 1:1 window and a cropped window.
+	auto capture = paintedRect( 1920, 1080, 0, 0, 1.5, 1.5 );
+	assert( std::abs( state.map( capture, box ).x - 200.0 / 3 ) < 0.001 );
+	assert( (state.map( paintedRect( 960, 540, -160, -90, 1, 1 ), box ) == Rect{ 210, 170, 200, 60 }) );
+	assert( (state.map( paintedRect( 960, 540, 120, 80, 0.5, 1 ), box ) == Rect{ -20, 0, 400, 60 }) );
 }
 
 static void rendering()
@@ -136,6 +183,7 @@ static void rendering()
 int main()
 {
 	parser();
+	mapping();
 	rendering();
 	sockets();
 }

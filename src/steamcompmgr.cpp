@@ -2025,6 +2025,102 @@ static std::optional<ags_frame::Focus> ags_snapshot_focus( global_focus_t *pFocu
 	return focus;
 }
 
+// All state, including the two output-size caches, belongs to the compositor thread.
+struct Highlight final : gamescope::IWaitable
+{
+	ags_highlight::Server server;
+	uint64_t serial = 0;
+	bool captured = false;
+	struct Cache
+	{
+		ags_highlight::Rect window;
+		int width, height;
+		vec2_t offset, scale;
+		gamescope::OwningRc<CVulkanTexture> texture;
+	} display{}, capture{};
+
+	int GetFD() override { return server.fd(); }
+	void OnPollIn() override
+	{
+		if ( server.dispatch() )
+			damage();
+	}
+
+	void damage()
+	{
+		display = {};
+		capture = {};
+		++serial;
+		hasRepaint = hasRepaintNonBasePlane = true;
+	}
+
+	void paint( FrameInfo_t &frame, ags_highlight::Rect window, Cache &cache )
+	{
+		if ( window.width <= 0 || window.height <= 0 )
+			return;
+		int width = currentOutputWidth, height = currentOutputHeight;
+		if ( cache.window != window || cache.width != width || cache.height != height )
+		{
+			static bool warned = false;
+			if ( !warned && server.state().mismatch( window ) )
+			{
+				xwm_log.warnf( "Launcher highlight aspect differs from focus, scaling to the painted window" );
+				warned = true;
+			}
+			cache = {};
+			cache.window = window;
+			cache.width = width;
+			cache.height = height;
+			auto image = ags_highlight::render( server.state(), window, width, height );
+			if ( image.pixels.empty() )
+				return;
+			// Write an immutable, coherent image. The usual bits uploader waits
+			// for the GPU, and its shared staging buffer can wait again on wrap.
+			CVulkanTexture::createFlags flags;
+			flags.bSampled = flags.bMappable = flags.bHostWritten = true;
+			const auto modifiers = GetBackend()->GetSupportedModifiers( DRM_FORMAT_ARGB8888 );
+			flags.bFlippable = &cache == &display && !GetBackend()->PresentsToOtherGpu() &&
+				std::find( modifiers.begin(), modifiers.end(), DRM_FORMAT_MOD_LINEAR ) != modifiers.end();
+			auto allocate = [&] {
+				cache.texture = new CVulkanTexture();
+				return cache.texture->BInit( image.width, image.height, 1, DRM_FORMAT_ARGB8888, flags );
+			};
+			if ( !allocate() )
+			{
+				const bool retry = flags.bFlippable;
+				flags.bFlippable = false;
+				if ( !retry || !allocate() )
+				{
+					cache.texture = nullptr;
+					xwm_log.errorf( "Cannot allocate launcher outline texture" );
+					return;
+				}
+			}
+			for ( int y = 0; y < image.height; ++y )
+				memcpy( cache.texture->mappedData() + y * cache.texture->rowPitch(),
+					image.pixels.data() + y * image.width, image.width * sizeof( uint32_t ) );
+			cache.offset = { -float( image.x ), -float( image.y ) };
+			cache.scale = { float( image.scale ), float( image.scale ) };
+		}
+		if ( !cache.texture )
+			return;
+		if ( auto layer = frame.layers.push() )
+		{
+			frame.bCompositeHighlight = !cache.texture->GetBackendFb();
+			layer->tex = cache.texture;
+			layer->offset = cache.offset;
+			layer->scale = cache.scale;
+			layer->opacity = 1;
+			layer->zpos = g_zposExternalOverlay;
+			layer->colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
+			layer->eAlphaBlendingMode = ALPHA_BLENDING_MODE_PREMULTIPLIED;
+			layer->filter = GamescopeUpscaleFilter::LINEAR;
+			layer->blackBorder = layer->applyColorMgmt = false;
+		}
+	}
+};
+static std::unique_ptr<Highlight> highlight;
+
 // After the pass's paint: host events, the follow decisions and the nested window's shape.
 static void ags_after_paint( global_focus_t *pFocus, ags_frame::Painted painted )
 {
@@ -2035,7 +2131,11 @@ static void ags_after_paint( global_focus_t *pFocus, ags_frame::Painted painted 
 	const ags_frame::Events events = s_agsReporter.step( s_agsFocus, painted, inputs );
 
 	if ( events.focus )
+	{
+		if ( highlight && highlight->server.focus( *events.focus ) )
+			highlight->damage();
 		ags_ready::focus( *events.focus );
+	}
 	if ( events.firstFrame )
 		ags_ready::first_frame( *events.firstFrame, painted.time );
 	if ( events.size )
@@ -2780,11 +2880,13 @@ gamescope::ConVar<bool> cv_paint_debug_pause_base_plane( "paint_debug_pause_base
 
 static FrameInfo_t::Layer_t *
 paint_window_commit( const gamescope::Rc<commit_t> &lastCommit, steamcompmgr_win_t *w, steamcompmgr_win_t *scaleW, struct FrameInfo_t *frameInfo,
-			  MouseCursor *cursor, PaintWindowFlags flags = 0, float flOpacityScale = 1.0f, steamcompmgr_win_t *fit = nullptr )
+			  MouseCursor *cursor, PaintWindowFlags flags = 0, float flOpacityScale = 1.0f, steamcompmgr_win_t *fit = nullptr,
+			  ags_highlight::Rect *highlightBounds = nullptr )
 
 {
 	int32_t sourceWidth, sourceHeight;
 	int32_t baseWidth, baseHeight;
+	int32_t windowWidth = 0, windowHeight = 0;
 	float drawXOffset = 0, drawYOffset = 0;
 	float currentScaleRatio_x = 1.0;
 	float currentScaleRatio_y = 1.0;
@@ -2848,6 +2950,9 @@ paint_window_commit( const gamescope::Rc<commit_t> &lastCommit, steamcompmgr_win
 			baseHeight = sourceHeight;
 		}
 
+		// A popup can enlarge the fitted area without enlarging the window.
+		windowWidth = baseWidth;
+		windowHeight = baseHeight;
 		if ( fit )
 		{
 			// If we have an override window, try to fit it in as long as it won't make our scale go below 1.0.
@@ -2933,6 +3038,11 @@ paint_window_commit( const gamescope::Rc<commit_t> &lastCommit, steamcompmgr_win
 	frameInfo->focusedWindowScale = { 1.0f / baseScaleRatio_x, 1.0f / baseScaleRatio_y };
 	frameInfo->focusedWindowOffset = { float( -baseXOffset ), float( -baseYOffset ) };
 
+	if ( highlightBounds )
+		*highlightBounds = ags_highlight::paintedRect( windowWidth, windowHeight,
+			frameInfo->focusedWindowOffset.x, frameInfo->focusedWindowOffset.y,
+			frameInfo->focusedWindowScale.x, frameInfo->focusedWindowScale.y );
+
 	layer->blackBorder = flags & PaintWindowFlag::DrawBorders;
 
 	layer->applyColorMgmt = g_ColorMgmt.pending.enabled;
@@ -2987,121 +3097,6 @@ struct XdgPaintTree_t
 	// The content's viewport source box, in buffer pixels.
 	struct wlr_fbox contentSource = {};
 };
-
-// All state, including the two output-size caches, belongs to the compositor thread.
-struct Highlight final : gamescope::IWaitable
-{
-	ags_highlight::Server server;
-	uint64_t serial = 0;
-	bool captured = false;
-	struct Cache
-	{
-		ags_highlight::Rect window;
-		int width, height;
-		vec2_t offset, scale;
-		gamescope::OwningRc<CVulkanTexture> texture;
-	} display{}, capture{};
-
-	int GetFD() override { return server.fd(); }
-	void OnPollIn() override
-	{
-		if ( !server.dispatch() )
-			return;
-		display = {};
-		capture = {};
-		++serial;
-		hasRepaint = hasRepaintNonBasePlane = true;
-	}
-
-	bool active() const { return !server.state().boxes.empty(); }
-
-	// Snapshot before overrides and overlays replace the focus transform.
-	ags_highlight::Rect bounds( steamcompmgr_win_t *w, const FrameInfo_t &frame )
-	{
-		if ( !frame.layers.count() || !frame.layers.get( 0 ).tex )
-			return {};
-		double width = frame.layers.get( 0 ).tex->width();
-		double height = frame.layers.get( 0 ).tex->height();
-		if ( w && w->type == steamcompmgr_win_type_t::XDG && w->xdg().bPaintTree )
-		{
-			width = w->xdg().surface.nSurfaceWidth;
-			height = w->xdg().surface.nSurfaceHeight;
-		}
-		else if ( auto commit = w ? get_window_last_done_commit_peek( w ) : nullptr; commit && commit->vulkanTex )
-		{
-			width = commit->vulkanTex->width();
-			height = commit->vulkanTex->height();
-		}
-		return { -frame.focusedWindowOffset.x, -frame.focusedWindowOffset.y,
-			width / frame.focusedWindowScale.x, height / frame.focusedWindowScale.y };
-	}
-
-	void paint( FrameInfo_t &frame, ags_highlight::Rect window, Cache &cache )
-	{
-		if ( window.width <= 0 || window.height <= 0 )
-			return;
-		int width = currentOutputWidth, height = currentOutputHeight;
-		if ( cache.window != window || cache.width != width || cache.height != height )
-		{
-			static bool warned = false;
-			if ( !warned && server.state().mismatch( window ) )
-			{
-				xwm_log.warnf( "Launcher highlight aspect differs from focus, scaling to the painted window" );
-				warned = true;
-			}
-			cache = {};
-			cache.window = window;
-			cache.width = width;
-			cache.height = height;
-			auto image = ags_highlight::render( server.state(), window, width, height );
-			if ( image.pixels.empty() )
-				return;
-			// Write an immutable, coherent image. The usual bits uploader waits
-			// for the GPU, and its shared staging buffer can wait again on wrap.
-			CVulkanTexture::createFlags flags;
-			flags.bSampled = flags.bMappable = flags.bHostWritten = true;
-			const auto modifiers = GetBackend()->GetSupportedModifiers( DRM_FORMAT_ARGB8888 );
-			flags.bFlippable = &cache == &display && !GetBackend()->PresentsToOtherGpu() &&
-				std::find( modifiers.begin(), modifiers.end(), DRM_FORMAT_MOD_LINEAR ) != modifiers.end();
-			auto allocate = [&] {
-				cache.texture = new CVulkanTexture();
-				return cache.texture->BInit( image.width, image.height, 1, DRM_FORMAT_ARGB8888, flags );
-			};
-			if ( !allocate() )
-			{
-				const bool retry = flags.bFlippable;
-				flags.bFlippable = false;
-				if ( !retry || !allocate() )
-				{
-					cache.texture = nullptr;
-					xwm_log.errorf( "Cannot allocate launcher outline texture" );
-					return;
-				}
-			}
-			for ( int y = 0; y < image.height; ++y )
-				memcpy( cache.texture->mappedData() + y * cache.texture->rowPitch(),
-					image.pixels.data() + y * image.width, image.width * sizeof( uint32_t ) );
-			cache.offset = { -float( image.x ), -float( image.y ) };
-			cache.scale = { float( image.scale ), float( image.scale ) };
-		}
-		if ( !cache.texture )
-			return;
-		if ( auto layer = frame.layers.push() )
-		{
-			frame.bCompositeHighlight = !cache.texture->GetBackendFb();
-			layer->tex = cache.texture;
-			layer->offset = cache.offset;
-			layer->scale = cache.scale;
-			layer->opacity = 1;
-			layer->zpos = g_zposOverlay;
-			layer->colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
-			layer->eAlphaBlendingMode = ALPHA_BLENDING_MODE_PREMULTIPLIED;
-			layer->filter = GamescopeUpscaleFilter::LINEAR;
-			layer->blackBorder = layer->applyColorMgmt = false;
-		}
-	}
-};
-static std::unique_ptr<Highlight> highlight;
 
 // Layers left for what paint_all draws over the window (cursor, overlays, notification).
 static constexpr int k_nXdgTreeReservedLayers = 3;
@@ -3283,14 +3278,14 @@ static gamescope::Rc<CVulkanTexture> xdg_tree_surface_texture( XdgTreeSurface_t 
 // Replaces the window's layer with one per visible surface of its tree, each at its place in the
 // toplevel (whose coordinates paint_window_commit mapped to the output), honouring its viewport.
 static FrameInfo_t::Layer_t *paint_xdg_tree( steamcompmgr_win_t *w, const gamescope::Rc<commit_t> &lastCommit, const XdgPaintTree_t &tree,
-	struct FrameInfo_t *frameInfo, FrameInfo_t::Layer_t *pWindowLayer )
+	struct FrameInfo_t *frameInfo, FrameInfo_t::Layer_t *pWindowLayer, bool reserveHighlight )
 {
 	const FrameInfo_t::Layer_t windowLayer = *pWindowLayer;
 	const int nFirst = frameInfo->layers.count() - 1;
 	frameInfo->layers.truncate( nFirst );
 
 	const ags_wine_wayland::PointerMapping window{ windowLayer.scale.x, windowLayer.scale.y, windowLayer.offset.x, windowLayer.offset.y };
-	const size_t uMax = size_t( std::max( 1, k_nMaxLayers - nFirst - k_nXdgTreeReservedLayers - int( highlight && highlight->active() ) ) );
+	const size_t uMax = size_t( std::max( 1, k_nMaxLayers - nFirst - k_nXdgTreeReservedLayers - int( reserveHighlight ) ) );
 	const std::vector<size_t> layers = ags_wine_wayland::fit_layers( tree.rects, tree.visible, tree.nContent, uMax );
 	if ( layers.size() < tree.visible.size() )
 	{
@@ -3367,7 +3362,8 @@ static FrameInfo_t::Layer_t *paint_xdg_tree( steamcompmgr_win_t *w, const gamesc
 
 static bool
 paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *scaleW, struct FrameInfo_t *frameInfo,
-			  MouseCursor *cursor, PaintWindowFlags flags = 0, float flOpacityScale = 1.0f, steamcompmgr_win_t *fit = nullptr )
+			  MouseCursor *cursor, PaintWindowFlags flags = 0, float flOpacityScale = 1.0f, steamcompmgr_win_t *fit = nullptr,
+			  ags_highlight::Rect *highlightBounds = nullptr )
 {
 	gamescope::Rc<commit_t> lastCommit;
 	if ( w )
@@ -3401,10 +3397,10 @@ paint_window(global_focus_t *pFocus, steamcompmgr_win_t *w, steamcompmgr_win_t *
 	if ( w && w->type == steamcompmgr_win_type_t::XDG )
 		w->xdg().bPaintTree = bTree;
 
-	FrameInfo_t::Layer_t *layer = paint_window_commit( lastCommit, w, scaleW, frameInfo, cursor, flags, flOpacityScale, fit );
+	FrameInfo_t::Layer_t *layer = paint_window_commit( lastCommit, w, scaleW, frameInfo, cursor, flags, flOpacityScale, fit, highlightBounds );
 
 	if ( layer && bTree )
-		layer = paint_xdg_tree( w, lastCommit, tree, frameInfo, layer );
+		layer = paint_xdg_tree( w, lastCommit, tree, frameInfo, layer, highlightBounds != nullptr );
 
 	if ( layer && ( flags & PaintWindowFlag::BasePlane ) )
 	{
@@ -3659,10 +3655,10 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 		pFocus = GetCurrentFocus();
 	}
 
-	// During a focus gap the display keeps the last base. Use it for the
-	// highlight and its final clear too, never for an app-specific capture.
+	// Publish a final clean base if focus disappeared while the stream
+	// showed an outline. Never draw an outline on a held frame.
 	const bool held = pFocus && !pFocus->focusWindow && !ulFocusAppId && highlight &&
-		( highlight->active() || highlight->captured ) && pFocus->HeldCommits[HELD_COMMIT_BASE];
+		highlight->captured && pFocus->HeldCommits[HELD_COMMIT_BASE];
 	if ( !pFocus || ( !pFocus->focusWindow && !held ) )
 		return finish( "focus" );
 
@@ -3738,7 +3734,8 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 	// Static games still need independently changing overlay/cursor/focus state.
 	uint64_t visualState = held ? 0 : pFocus->focusWindow->seq;
 	auto appendVisual = [&](uint64_t value) { visualState = visualState * 31 + value; };
-	if ( highlight ) appendVisual( highlight->serial );
+	const bool drawHighlight = highlight && !held && highlight->server.matches( pFocus->focusWindow->seq );
+	if ( drawHighlight ) appendVisual( highlight->serial );
 	appendVisual(held ? 0 : pFocus->focusWindow->opacity);
 	// A native window painted as a tree shows its other surfaces' frames too (a game presenting
 	// to a client surface that is not the content, a GDI launcher over its content).
@@ -3791,13 +3788,12 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 
 	// Paint the windows we have onto the Pipewire stream.
 	steamcompmgr_win_t *fit = pFocus->overrideWindow;
+	ags_highlight::Rect highlightBounds{};
 	if ( held )
 		paint_cached_base_layer( agsContentCommit, pFocus->CachedPlanes[HELD_COMMIT_BASE], &frameInfo, 1.0f, true );
 	else
-		paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &frameInfo, nullptr, 0, 1.0f, fit );
-
-	const bool drawHighlight = highlight && highlight->active();
-	const auto highlightBounds = drawHighlight ? highlight->bounds( pFocus->focusWindow, frameInfo ) : ags_highlight::Rect{};
+		paint_window( pFocus, pFocus->focusWindow, pFocus->focusWindow, &frameInfo, nullptr, 0, 1.0f, fit,
+			drawHighlight ? &highlightBounds : nullptr );
 
 	// The 10-bit export always carries the picture: SDR layers are mapped into
 	// PQ by the HDR screenshot LUT. The consumer learns which kind the game is.
@@ -3829,14 +3825,14 @@ static bool paint_pipewire(bool fromReady, uint64_t scheduledWake = 0, unsigned 
 		}
 	}
 
+	if ( drawHighlight )
+		highlight->paint( frameInfo, highlightBounds, highlight->capture );
+
 	if ( !ulFocusAppId && pFocus->overlayWindow && pFocus->overlayWindow->opacity )
 	{
 		paint_window( pFocus, pFocus->overlayWindow, pFocus->overlayWindow, &frameInfo, nullptr, PaintWindowFlag::DrawBorders | PaintWindowFlag::NoFilter |
 				( cv_overlay_unmultiplied_alpha ? PaintWindowFlag::CoverageMode : 0 )  );
 	}
-
-	if ( drawHighlight )
-		highlight->paint( frameInfo, highlightBounds, highlight->capture );
 
 	// PipeWire is the remote view; preserve the compositor's cursor semantics.
 	// A remote device has no host cursor: draw it into the picture.
@@ -4020,6 +4016,9 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Pai
 
 	// If the window we'd paint as the base layer is the streaming client,
 	// find the video underlay and put it up first in the scenegraph
+	// A new focus can paint before ags_after_paint publishes its sequence.
+	const bool drawHighlight = highlight && w && highlight->server.matches( w->seq );
+	ags_highlight::Rect highlightBounds{};
 	bool agsGameFrame = false;
 	if ( cv_paint_primary_plane )
 	{
@@ -4050,7 +4049,7 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Pai
 				uint32_t flags = 0;
 				if ( !bHasVideoUnderlay )
 					flags |= PaintWindowFlag::BasePlane;
-				agsGameFrame = paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, flags) && w->opacity;
+				agsGameFrame = paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, flags, 1.0f, nullptr, drawHighlight ? &highlightBounds : nullptr) && w->opacity;
 				if ( pFocus == GetCurrentMouseFocus() )
 					update_touch_scaling( &frameInfo );
 				
@@ -4068,7 +4067,8 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Pai
 						: ((currentTime - pFocus->uFadeOutStartTime) / (float)g_FadeOutDuration);
 			
 					paint_cached_base_layer(pFocus->HeldCommits[HELD_COMMIT_FADE], pFocus->CachedPlanes[HELD_COMMIT_FADE], &frameInfo, 1.0f - opacityScale, false);
-					agsGameFrame = paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, PaintWindowFlag::BasePlane | PaintWindowFlag::FadeTarget | PaintWindowFlag::DrawBorders, opacityScale, fit);
+					agsGameFrame = paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, PaintWindowFlag::BasePlane | PaintWindowFlag::FadeTarget | PaintWindowFlag::DrawBorders, opacityScale, fit,
+						drawHighlight ? &highlightBounds : nullptr);
 				}
 				else
 				{
@@ -4082,7 +4082,8 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Pai
 						}
 					}
 					// Just draw focused window as normal, be it Steam or the game
-					agsGameFrame = paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, PaintWindowFlag::BasePlane | PaintWindowFlag::DrawBorders, 1.0f, fit);
+					agsGameFrame = paint_window(pFocus, w, w, &frameInfo, pFocus->cursor, PaintWindowFlag::BasePlane | PaintWindowFlag::DrawBorders, 1.0f, fit,
+						drawHighlight ? &highlightBounds : nullptr);
 
 					bool needsScaling = frameInfo.layers.get( 0 ).scale.x < 0.999f && frameInfo.layers.get( 0 ).scale.y < 0.999f;
 					GamescopeUpscaleFilter eLayer0Filter = ResolveUpscaleFilter( frameInfo.eUpscaleFilter, frameInfo.layers.get( 0 ).colorspace, frameInfo.layers.get( 0 ).isYcbcr() );
@@ -4118,8 +4119,6 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Pai
 	// Leave room for the layers painted after these, so an underlay and a pile of helper windows
 	// cannot push out the Steam overlay or the cursor. The mura plane is not reserved and yields
 	// when the frame is full.
-	const bool drawHighlight = highlight && highlight->active();
-	const auto highlightBounds = drawHighlight ? highlight->bounds( w, frameInfo ) : ags_highlight::Rect{};
 	int nReservedLayers = 1 + int( drawHighlight ); // cursor and launcher
 	if ( externalOverlay && externalOverlay->opacity && cv_paint_external_overlay_plane )
 		nReservedLayers++;
@@ -4142,7 +4141,8 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Pai
 		//update_touch_scaling( &frameInfo );
 	}
 
-	// Decorations (eg. Xalia's highlight) paint like overrides, above them.
+	// X11 decorations and the socket outline share the same stacking position,
+	// below system overlays. Only real X windows go through pick_decoration_windows.
 	if ( w && !w->isSteamStreamingClient && cv_paint_override_redirect_plane )
 	{
 		for ( steamcompmgr_win_t *decoration : pFocus->decorationWindows )
@@ -4157,6 +4157,9 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Pai
 				paint_window( pFocus, decoration, w, &frameInfo, pFocus->cursor, PaintWindowFlag::NoFilter, 1.0f, decoration );
 		}
 	}
+
+	if ( drawHighlight )
+		highlight->paint( frameInfo, highlightBounds, highlight->display );
 
 	// If we have any layers that aren't a cursor or overlay, then we have valid contents for presentation.
 	const bool bValidContents = frameInfo.layers.count() > 0;
@@ -4228,9 +4231,6 @@ paint_all( global_focus_t *pFocus, bool async, bool bRepeatFrame, ags_frame::Pai
 		// We determine whether we are grabbed etc this way.
 		pFocus->cursor->undirty();
 	}
-
-	if ( drawHighlight )
-		highlight->paint( frameInfo, highlightBounds, highlight->display );
 
 	// Draw cursor if we need to
 	if (input && ShouldDrawCursor() && cv_paint_cursor_plane) {

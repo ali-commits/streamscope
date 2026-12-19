@@ -14,6 +14,13 @@ namespace ags_highlight
 		bool operator==( const Rect & ) const = default;
 	};
 
+	// The base transform maps output pixels to source pixels. Invert it
+	// before any overlay can overwrite it or a native tree can split it.
+	inline Rect paintedRect( double width, double height, double offsetX, double offsetY, double scaleX, double scaleY )
+	{
+		return { -offsetX, -offsetY, width / scaleX, height / scaleY };
+	}
+
 	struct State
 	{
 		double width = 0, height = 0;
@@ -35,6 +42,8 @@ namespace ags_highlight
 		bool start( const char *managed, const char *path );
 		int fd() const { return poller; }
 		bool dispatch();
+		bool focus( uint64_t seq );
+		bool matches( uint64_t seq ) const { return !current.boxes.empty() && seq == focusSeq; }
 		const State &state() const { return current; }
 
 	private:
@@ -44,6 +53,7 @@ namespace ags_highlight
 		std::string path, line;
 		struct stat bound = {};
 		bool overflow = false;
+		uint64_t focusSeq = 0;
 		State current;
 	};
 
