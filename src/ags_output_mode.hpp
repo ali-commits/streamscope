@@ -6,6 +6,12 @@
 
 namespace ags_output
 {
+	// A confirmation belongs to exactly one request on a live node.
+	constexpr bool confirmed(bool live, uint64_t settled, uint64_t requested)
+	{
+		return live && requested != 0 && settled == requested;
+	}
+
 	// An expired or superseded request must never release capture onto
 	// a node that has not confirmed its format yet.
 	enum class Ack { Wait, Reply, Refuse };

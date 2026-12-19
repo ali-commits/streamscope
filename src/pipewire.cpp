@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "ags_output_mode.hpp"
 #include "main.hpp"
 #include "pipewire.hpp"
 #include "steamcompmgr.hpp"
@@ -863,8 +864,9 @@ bool init_pipewire(const char *remote)
 
 	static struct spa_hook core_hook;
 	s_outputSyncSeq = -1;
-	s_outputSyncTicket = 0;
-	s_outputSettled.store(s_outputRequested.load());
+	// A fresh node cannot confirm a ticket left by the previous node.
+	s_outputSyncTicket = s_outputRequested.load();
+	s_outputSettled.store(0);
 	pw_core_add_listener(state->core, &core_hook, &core_events, state);
 
 	state->stream = pw_stream_new(state->core, "gamescope",
@@ -981,6 +983,11 @@ bool stop_pipewire(void)
 
 uint64_t pipewire_output_changed(void)
 {
+	{
+		std::lock_guard lock(s_threadMutex);
+		if (!s_bThreadLive)
+			return 0; // A local-only output has no capture node to renegotiate.
+	}
 	const uint64_t ticket = s_outputRequested.fetch_add(1) + 1;
 	nudge_pipewire();
 	return ticket;
@@ -988,12 +995,8 @@ uint64_t pipewire_output_changed(void)
 
 bool pipewire_output_settled(uint64_t ticket)
 {
-	{
-		std::lock_guard lock(s_threadMutex);
-		if (!s_bThreadLive)
-			return true;
-	}
-	return s_outputSettled.load() >= ticket;
+	std::lock_guard lock(s_threadMutex);
+	return ags_output::confirmed(s_bThreadLive, s_outputSettled.load(), ticket);
 }
 
 bool pipewire_lost(void)
