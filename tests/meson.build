@@ -82,5 +82,5 @@ test('ags_fullscreen_output', ags_fullscreen_output_test)
 
 ags_highlight_test = executable('ags_highlight_test', 'test_ags_highlight.cpp',
   '../src/ags_highlight.cpp', '../src/ags_highlight_render.cpp',
-  dependencies: [dependency('yyjson'), dependency('cairo')])
+  dependencies: [dependency('yyjson')])
 test('ags_highlight', ags_highlight_test)

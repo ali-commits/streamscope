@@ -2,8 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <numbers>
-#include <cairo.h>
+
 
 namespace ags_highlight
 {
@@ -19,6 +18,47 @@ namespace ags_highlight
 		return ratio > 2 || ratio < 0.5;
 	}
 
+	// Signed distance to the rounded edge in texture pixels. Skip the hollow
+	// centre of each scanline, so work grows with the outline's perimeter.
+	static void outline( Bitmap &image, Rect box, double unit )
+	{
+		const double scale = image.scale;
+		const double halfW = box.width * scale / 2, halfH = box.height * scale / 2;
+		const double cx = ( box.x - image.x ) * scale + halfW;
+		const double cy = ( box.y - image.y ) * scale + halfH;
+		const double radius = std::min( { halfW, halfH, 8 * unit * scale } );
+		const double stroke = std::max( 0.65, unit * scale );
+		const double pad = 6 * stroke + 1;
+		const int left = std::max( 0, int( std::floor( cx - halfW - pad ) ) );
+		const int right = std::min( image.width, int( std::ceil( cx + halfW + pad ) ) );
+		const int top = std::max( 0, int( std::floor( cy - halfH - pad ) ) );
+		const int bottom = std::min( image.height, int( std::ceil( cy + halfH + pad ) ) );
+		for ( int y = top; y < bottom; ++y )
+		{
+			const double dy = std::abs( y + 0.5 - cy ) - halfH + radius;
+			for ( int x = left; x < right; ++x )
+			{
+				const double dx = std::abs( x + 0.5 - cx ) - halfW + radius;
+				if ( dy < -pad && dx < -pad )
+				{
+					x = std::max( x, int( cx + halfW - radius - pad ) - 1 );
+					continue;
+				}
+				const double d = std::abs( ( dx > 0 && dy > 0 ? std::sqrt( dx*dx + dy*dy ) : std::max( dx, dy ) ) - radius );
+				if ( d >= 6 * stroke )
+					continue;
+				const double light = std::clamp( 1.25 * stroke + 0.5 - d, 0.0, 1.0 );
+				const double dark = ( 1 - light ) * 0.9 * std::clamp( 2.5 * stroke + 0.5 - d, 0.0, 1.0 );
+				const double glow = ( 1 - light - dark ) * 0.5 * ( 1 - d / (6 * stroke) );
+				const auto channel = [&]( int a, int b, int c ) { return uint32_t( a*light + b*dark + c*glow + 0.5 ); };
+				const uint32_t pixel = channel(255,255,255) << 24 | channel(140,4,50) << 16 |
+					channel(240,23,204) << 8 | channel(255,41,255);
+				auto &dst = image.pixels[y * image.width + x];
+				dst = std::max( dst, pixel );
+			}
+		}
+	}
+
 	Bitmap render( const State &state, Rect window, int width, int height )
 	{
 		const double unit = std::max( 0.75, height / 1080.0 );
@@ -31,7 +71,7 @@ namespace ags_highlight
 			if ( r.x - pad >= width || r.y - pad >= height ||
 			     r.x + r.width + pad <= 0 || r.y + r.height + pad <= 0 )
 				continue;
-			// Keep extreme offscreen edges outside Cairo's visible clip.
+			// Limit offscreen extents before converting to integer pixel bounds.
 			double x = std::max( -2.0 * width, r.x ), y = std::max( -2.0 * height, r.y );
 			double x2 = std::min( 3.0 * width, r.x + r.width ), y2 = std::min( 3.0 * height, r.y + r.height );
 			visible.push_back( { x, y, x2 - x, y2 - y } );
@@ -43,7 +83,7 @@ namespace ags_highlight
 		if ( visible.empty() )
 			return {};
 
-		// Crop to the outlines. Even widely separated boxes must fit the Vulkan upload buffer.
+		// Crop to the outlines and bound memory even for widely separated boxes.
 		Bitmap image = {};
 		image.x = std::max( 0, int( std::floor( left ) ) );
 		image.y = std::max( 0, int( std::floor( top ) ) );
@@ -53,35 +93,8 @@ namespace ags_highlight
 		image.width = std::min( 1920, int( std::ceil( w * image.scale ) ) );
 		image.height = std::min( 1080, int( std::ceil( h * image.scale ) ) );
 		image.pixels.resize( image.width * image.height );
-		auto surface = cairo_image_surface_create_for_data( reinterpret_cast<unsigned char *>( image.pixels.data() ),
-			CAIRO_FORMAT_ARGB32, image.width, image.height, image.width * 4 );
-		auto cr = cairo_create( surface );
-		cairo_scale( cr, image.scale, image.scale );
-		cairo_translate( cr, -image.x, -image.y );
-		for ( auto [x, y, w, h] : visible )
-		{
-			double r = std::min( { 8 * unit, w / 2, h / 2 } );
-			constexpr double q = std::numbers::pi / 2;
-			cairo_arc( cr, x + w - r, y + r, r, -q, 0 );
-			cairo_arc( cr, x + w - r, y + h - r, r, 0, q );
-			cairo_arc( cr, x + r, y + h - r, r, q, 2*q );
-			cairo_arc( cr, x + r, y + r, r, 2*q, 3*q );
-			cairo_close_path( cr );
-			for ( int i = 6; i >= 3; --i )
-			{
-				cairo_set_source_rgba( cr, 0.2, 0.8, 1, 0.035 * (7 - i) );
-				cairo_set_line_width( cr, 2 * i * unit );
-				cairo_stroke_preserve( cr );
-			}
-			cairo_set_source_rgba( cr, 0.015, 0.09, 0.16, 0.85 );
-			cairo_set_line_width( cr, 5 * unit );
-			cairo_stroke_preserve( cr );
-			cairo_set_source_rgb( cr, 0.55, 0.94, 1 );
-			cairo_set_line_width( cr, 2.5 * unit );
-			cairo_stroke( cr );
-		}
-		cairo_destroy( cr );
-		cairo_surface_destroy( surface );
+		for ( Rect box : visible )
+			outline( image, box, unit );
 		return image;
 	}
 }
