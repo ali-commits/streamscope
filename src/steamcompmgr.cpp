@@ -11486,6 +11486,7 @@ steamcompmgr_main(int argc, char **argv)
 			highlight = std::move( launcher );
 		else
 			xwm_log.errorf_errno( "Cannot start launcher highlight socket" );
+		unsetenv( "AGS_STREAMSCOPE_HIGHLIGHT_SOCKET" );
 	}
 
 	if ( readyPipeFD != -1 )
