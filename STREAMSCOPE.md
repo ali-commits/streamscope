@@ -23,21 +23,32 @@ The integration branch is `ags/main`. Its source integration commit
 
 ## Launcher highlight
 
-Set `AGS_STREAMSCOPE_HIGHLIGHT_SOCKET` to a Unix stream socket path in a private
-directory. Streamscope listens there. A new client replaces the previous one.
-Send one JSON object per line, up to 64 KiB and 32 boxes.
+MyGS sets `AGS_STREAMSCOPE=1` and `AGS_STREAMSCOPE_HIGHLIGHT_SOCKET` to a Unix
+stream socket path. The existing parent directory must belong to the user and
+have mode 0700. Streamscope refuses symlinks and listens with mode 0600. A new
+client replaces the previous one. Send one JSON object per line, up to 64 KiB
+and 32 boxes.
 
 ```json
 {"version":1,"window":{"title":"Launcher","width":800,"height":450},"boxes":[{"kind":"target","x":78,"y":158,"width":304,"height":58}]}
 ```
 
-Coordinates start at the outer window's top left. Streamscope scales all kinds
-to the painted window, including a held frame during a focus gap. The title is
-informational. Invalid lines leave the selection unchanged. An empty array or
-disconnect clears it. Use an all-layers screenshot to include the outline.
+Coordinates start at the outer window's top left. A message belongs to the
+window sequence reported by the focus snapshot. A focus change, disconnect
+or empty array clears it. Lines received without focus are ignored. Invalid
+lines leave the selection unchanged. The title is informational.
 
-The build uses yyjson and Cairo. `tests/test_ags_highlight.cpp` covers the socket,
-parser, mapping and outline pixels.
+The display and PipeWire paint the outline after X11 decorations and before
+system overlays. Both use the base transform before popups or overlays replace
+it. This includes 1:1 follow and the 0225 picture shape. When Wine draws a
+1920x1080 buffer on a 2560x1080 surface, local content follow uses the drawn
+shape. A visible native surface tree uses the toplevel dimensions instead.
+Use an all-layers screenshot to include the outline.
+
+The build uses yyjson for strict parsing. Streamscope rasterizes a cropped
+outline into a cached linear Vulkan texture. Whole-pixel moves of an unclipped
+single box reuse it. Empty selections add no layer. See
+`tests/test_ags_highlight.cpp` for socket, focus, mapping and pixel tests.
 
 ## Game identity
 
