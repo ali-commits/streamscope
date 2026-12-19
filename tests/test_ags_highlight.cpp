@@ -31,9 +31,6 @@ static void parser()
 	State saved = state;
 	assert( parse( valid + std::string(65536 - valid.size(), ' '), state ) );
 	for ( auto bad : { std::string("{}"), valid + "!", valid.substr( 1 ),
-		prefix + "null]}", prefix + box + ",{}]}",
-		std::string(valid).replace(valid.find("60"), 2, "-1"), prefix + R"({"x":"1","y":1,"width":1,"height":1}]})",
-		prefix + R"({"x":1e99,"y":1,"width":1,"height":1}]})",
 		std::string(65536, ' ') + valid, std::string(valid).replace(11, 1, "2"),
 		std::string(valid).replace(valid.find("100"), 3, "0") } )
 	{
@@ -44,7 +41,9 @@ static void parser()
 	for ( int i = 1; i < 32; ++i )
 		many += "," + box;
 	assert( parse( prefix + many + "]}", state ) );
-	assert( !parse( prefix + many + "," + box + "]}", state ) );
+	assert( parse( prefix + many + "," + box + "]}", state ) && state.boxes.size() == 32 );
+	assert( parse( prefix + "null,{}," + box + "]}", state ) && state == saved );
+	assert( parse( std::string(valid).replace(valid.find("60"), 2, "0"), state ) && state.boxes.empty() );
 	assert( parse( clearLine, state ) && state.boxes.empty() );
 }
 
@@ -107,6 +106,8 @@ static void sockets()
 		assert( focus( 42 ) && !server.matches( 100, 81 ) );
 		assert( !sendLine( a, "\n" ) && server.matches( 100, 80 ) );
 		assert( focus( 0 ) && focus( 41 ) && server.matches( 100, 80 ) );
+		assert( sendLine( a, "bad\n" ) && server.state().boxes.empty() );
+		assert( sendLine( a, valid + "\n" ) );
 		assert( sendLine( a, clearLine + "\n" ) && server.state().boxes.empty() );
 		for ( int i = 0; i < 9; ++i )
 			assert( !sendLine( a, std::string(8192, ' ') ) );

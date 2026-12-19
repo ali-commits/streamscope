@@ -27,7 +27,7 @@ MyGS sets `AGS_STREAMSCOPE_HIGHLIGHT_SOCKET` (local play and streams) to a Unix
 stream socket path. The existing parent directory must belong to the user and
 have mode 0700. Streamscope refuses symlinks and listens with mode 0600. A new
 client replaces the previous one. Send one JSON object per line, up to 64 KiB
-and 32 boxes.
+and 32 valid boxes. Bad boxes are skipped. A malformed line clears the outline.
 
 ```json
 {"version":1,"window":{"title":"Launcher","width":800,"height":450,"client":{"x":3,"y":30,"width":794,"height":417}},"boxes":[{"kind":"target","x":78,"y":158,"width":304,"height":58}]}

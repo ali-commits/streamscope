@@ -60,7 +60,7 @@ namespace ags_highlight
 		auto version = yyjson_obj_get( root, "version" );
 		auto boxes = yyjson_obj_get( root, "boxes" );
 		if ( !yyjson_is_uint( version ) || yyjson_get_uint( version ) != 1 ||
-		     !yyjson_is_arr( boxes ) || yyjson_arr_size( boxes ) > maxBoxes )
+		     !yyjson_is_arr( boxes ) )
 			return false;
 
 		State next;
@@ -77,8 +77,10 @@ namespace ags_highlight
 			Rect box;
 			if ( !number( item, "x", box.x ) || !number( item, "y", box.y ) ||
 			     !size( item, box.width, box.height ) )
-				return false;
+				continue;
 			next.boxes.push_back( box );
+			if ( next.boxes.size() == maxBoxes )
+				break;
 		}
 		out = std::move( next );
 		return true;
@@ -217,8 +219,8 @@ namespace ags_highlight
 			{
 				if ( buffer[j] == '\n' )
 				{
-					if ( !overflow )
-						parse( line, current );
+					if ( overflow || !parse( line, current ) )
+						current = {};
 					line.clear();
 					overflow = false;
 				}
