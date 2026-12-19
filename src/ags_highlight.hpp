@@ -44,7 +44,7 @@ namespace ags_highlight
 		int fd() const { return poller; }
 		bool dispatch();
 		bool focus( uint64_t seq );
-		bool matches( uint64_t seq ) const { return !current.boxes.empty() && seq == focusSeq; }
+		bool matches( int w, int h ) const { return !current.boxes.empty() && w == current.width && h == current.height; }
 		const State &state() const { return current; }
 
 	private:

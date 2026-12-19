@@ -85,7 +85,7 @@ static void sockets()
 			return server.dispatch();
 		};
 		int a = connectClient();
-		assert( !sendLine( a, valid + "\n" ) && server.state().boxes.empty() );
+		assert( sendLine( a, valid + "\n" ) && server.matches( 100, 80 ) );
 		ags_frame::Reporter reporter;
 		auto focus = [&]( uint64_t seq ) {
 			std::optional<ags_frame::Focus> snapshot;
@@ -94,18 +94,12 @@ static void sockets()
 			const auto e = reporter.step( snapshot, {}, {} );
 			return e.focus && server.focus( *e.focus );
 		};
-		assert( !focus( 41 ) );
+		assert( focus( 41 ) && server.matches( 100, 80 ) );
+		assert( !focus( 41 ) && !server.matches( 200, 160 ) );
 		assert( !sendLine( a, valid ) );
-		assert( sendLine( a, "\ninvalid\n" ) && server.state().boxes.size() == 1 );
-		assert( server.matches( 41 ) && !server.matches( 42 ) );
-		assert( !focus( 41 ) && server.matches( 41 ) );
-		assert( !sendLine( a, valid ) );
-		assert( focus( 42 ) && !server.matches( 42 ) && !server.matches( 41 ) );
-		assert( !sendLine( a, "\n" ) && server.state().boxes.empty() );
-		assert( sendLine( a, valid + "\n" ) && server.matches( 42 ) );
-		assert( focus( 0 ) && server.state().boxes.empty() );
-		assert( !focus( 42 ) && !server.matches( 42 ) );
-		assert( sendLine( a, valid + "\n" ) );
+		assert( focus( 42 ) && !server.matches( 100, 81 ) );
+		assert( !sendLine( a, "\n" ) && server.matches( 100, 80 ) );
+		assert( focus( 0 ) && focus( 41 ) && server.matches( 100, 80 ) );
 		assert( sendLine( a, clearLine + "\n" ) && server.state().boxes.empty() );
 		for ( int i = 0; i < 9; ++i )
 			assert( !sendLine( a, std::string(8192, ' ') ) );

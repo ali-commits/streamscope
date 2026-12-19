@@ -33,10 +33,9 @@ and 32 boxes.
 {"version":1,"window":{"title":"Launcher","width":800,"height":450},"boxes":[{"kind":"target","x":78,"y":158,"width":304,"height":58}]}
 ```
 
-Coordinates start at the outer window's top left. A message belongs to the
-window sequence reported by the focus snapshot. A focus change, disconnect
-or empty array clears it. Lines received without focus are ignored. Invalid
-lines leave the selection unchanged. The title is informational.
+Coordinates start at the outer window's top left. Focus changes repaint the
+latest complete state only when the focused surface size matches. Disconnect
+or an empty list clears it. The title is informational.
 
 The display and PipeWire paint the outline after X11 decorations and before
 system overlays. Both use the base transform before popups or overlays replace
