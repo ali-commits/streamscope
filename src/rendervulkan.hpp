@@ -153,6 +153,7 @@ public:
 
 		bool bFlippable : 1;
 		bool bMappable : 1;
+		bool bHostWritten : 1 = false; // immutable linear image populated before first use
 		bool bSampled : 1;
 		bool bStorage : 1;
 		bool bTransferSrc : 1;
@@ -220,6 +221,8 @@ public:
 	uint32_t queueFamily = VK_QUEUE_FAMILY_IGNORED;
 
 private:
+	friend class CVulkanCmdBuffer;
+	bool m_bHostWritten = false;
 	bool m_bInitialized = false;
 	bool m_bExternal = false;
 	bool m_bTransferSrc = false;
@@ -302,6 +305,7 @@ struct FrameInfo_t
 	GamescopeUpscaleScaler eUpscaleScaler = GamescopeUpscaleScaler::AUTO;
 	int nUpscaleSharpness = 0;
 	bool bFadingOut;
+	bool bCompositeHighlight = false;
 	BlurMode blurLayer0;
 	int blurRadius;
 

@@ -3920,7 +3920,7 @@ namespace gamescope
 			bNeedsFullComposite |= bNeedsCompositeFromFilter;
 			bNeedsFullComposite |= !cv_drm_cursor_plane && bDrewCursor;
 			bNeedsFullComposite |= g_bColorSliderInUse;
-			bNeedsFullComposite |= pFrameInfo->bFadingOut;
+			bNeedsFullComposite |= pFrameInfo->bFadingOut || pFrameInfo->bCompositeHighlight;
 			bNeedsFullComposite |= !g_reshade_effect.empty();
 
 			if ( g_bOutputHDREnabled )

@@ -1991,7 +1991,27 @@ void CVulkanCmdBuffer::prepareSrcImage(CVulkanTexture *image)
 		return;
 	// using the swapchain image as a source without writing to it doesn't make any sense
 	assert(image->outputImage() == false);
-	result.first->second.needsImport = image->externalImage();
+	// The first sample of a CPU-written overlay preserves the mapped bytes.
+	// Record this in the consuming command buffer, without a separate submit or wait.
+	if ( image->m_bHostWritten )
+	{
+		VkImageMemoryBarrier barrier = {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
+			.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED,
+			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.image = image->vkImage(),
+			.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+		};
+		m_device->vk.CmdPipelineBarrier( m_cmdBuffer, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			0, 0, nullptr, 0, nullptr, 1, &barrier );
+		image->m_bHostWritten = false;
+	}
+	else
+		result.first->second.needsImport = image->externalImage();
 	result.first->second.needsExport = image->externalImage();
 }
 
@@ -2238,6 +2258,12 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
 	};
 
+	if ( flags.bHostWritten )
+	{
+		assert( flags.bMappable && flags.bSampled );
+		m_bHostWritten = true;
+		imageInfo.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+	}
 	assert( imageInfo.format != VK_FORMAT_UNDEFINED );
 
 	// Cross-GPU: the composite queue writes it and the copy queue reads it.
@@ -2460,6 +2486,12 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 	g_device.vk.GetImageMemoryRequirements(g_device.device(), m_vkImage, &memRequirements);
 
 	int32_t nMemoryType = g_device.findMemoryType(properties, memRequirements.memoryTypeBits);
+	if ( nMemoryType < 0 && flags.bHostWritten )
+	{
+		nMemoryType = g_device.findMemoryType( VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, memRequirements.memoryTypeBits );
+		if ( nMemoryType < 0 )
+			return false;
+	}
 	if ( nMemoryType < 0 && flags.bFlippable && flags.bMappable )
 	{
 		// Cross-GPU output: any host-visible type still keeps it in system memory; only then device memory.
@@ -2582,6 +2614,8 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 		g_device.vk.GetImageSubresourceLayout(g_device.device(), m_vkImage, &image_subresource, &image_layout);
 
 		m_unRowPitch = image_layout.rowPitch;
+		if ( flags.bHostWritten && image_layout.offset != 0 )
+			return false;
 
 		if (isYcbcr())
 		{

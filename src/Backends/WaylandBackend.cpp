@@ -1393,7 +1393,7 @@ namespace gamescope
             bNeedsFullComposite |= pFrameInfo->blurLayer0;
             bNeedsFullComposite |= bNeedsCompositeFromFilter;
             bNeedsFullComposite |= g_bColorSliderInUse;
-            bNeedsFullComposite |= pFrameInfo->bFadingOut;
+            bNeedsFullComposite |= pFrameInfo->bFadingOut || pFrameInfo->bCompositeHighlight;
             bNeedsFullComposite |= !g_reshade_effect.empty();
 
             if ( g_bOutputHDREnabled )

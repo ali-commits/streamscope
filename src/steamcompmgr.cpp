@@ -3056,11 +3056,31 @@ struct Highlight final : gamescope::IWaitable
 			auto image = ags_highlight::render( server.state(), window, width, height );
 			if ( image.pixels.empty() )
 				return;
-			static_assert( 1920 * 1080 * 4 <= CVulkanDevice::upload_buffer_size );
+			// Write an immutable, coherent image. The usual bits uploader waits
+			// for the GPU, and its shared staging buffer can wait again on wrap.
 			CVulkanTexture::createFlags flags;
-			flags.bFlippable = true;
-			cache.texture = vulkan_create_texture_from_bits( image.width, image.height, image.width,
-				image.height, DRM_FORMAT_ARGB8888, flags, image.pixels.data() );
+			flags.bSampled = flags.bMappable = flags.bHostWritten = true;
+			const auto modifiers = GetBackend()->GetSupportedModifiers( DRM_FORMAT_ARGB8888 );
+			flags.bFlippable = &cache == &display && !GetBackend()->PresentsToOtherGpu() &&
+				std::find( modifiers.begin(), modifiers.end(), DRM_FORMAT_MOD_LINEAR ) != modifiers.end();
+			auto allocate = [&] {
+				cache.texture = new CVulkanTexture();
+				return cache.texture->BInit( image.width, image.height, 1, DRM_FORMAT_ARGB8888, flags );
+			};
+			if ( !allocate() )
+			{
+				const bool retry = flags.bFlippable;
+				flags.bFlippable = false;
+				if ( !retry || !allocate() )
+				{
+					cache.texture = nullptr;
+					xwm_log.errorf( "Cannot allocate launcher outline texture" );
+					return;
+				}
+			}
+			for ( int y = 0; y < image.height; ++y )
+				memcpy( cache.texture->mappedData() + y * cache.texture->rowPitch(),
+					image.pixels.data() + y * image.width, image.width * sizeof( uint32_t ) );
 			cache.offset = { -float( image.x ), -float( image.y ) };
 			cache.scale = { float( image.scale ), float( image.scale ) };
 		}
@@ -3068,6 +3088,7 @@ struct Highlight final : gamescope::IWaitable
 			return;
 		if ( auto layer = frame.layers.push() )
 		{
+			frame.bCompositeHighlight = !cache.texture->GetBackendFb();
 			layer->tex = cache.texture;
 			layer->offset = cache.offset;
 			layer->scale = cache.scale;
