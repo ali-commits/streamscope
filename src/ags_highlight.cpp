@@ -84,11 +84,11 @@ namespace ags_highlight
 		return epoll_ctl( poller, EPOLL_CTL_ADD, fd, &event ) == 0;
 	}
 
-	bool Server::start( const char *managed, const char *name )
+	bool Server::start( const char *name )
 	{
 		sockaddr_un address = {};
 		address.sun_family = AF_UNIX;
-		if ( !managed || strcmp( managed, "1" ) || !name || !*name || strlen( name ) >= sizeof( address.sun_path ) )
+		if ( !name || !*name || strlen( name ) >= sizeof( address.sun_path ) )
 		{
 			errno = EINVAL;
 			return false;

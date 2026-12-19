@@ -23,7 +23,7 @@ The integration branch is `ags/main`. Its source integration commit
 
 ## Launcher highlight
 
-MyGS sets `AGS_STREAMSCOPE=1` and `AGS_STREAMSCOPE_HIGHLIGHT_SOCKET` to a Unix
+MyGS sets `AGS_STREAMSCOPE_HIGHLIGHT_SOCKET` (local play and streams) to a Unix
 stream socket path. The existing parent directory must belong to the user and
 have mode 0700. Streamscope refuses symlinks and listens with mode 0600. A new
 client replaces the previous one. Send one JSON object per line, up to 64 KiB

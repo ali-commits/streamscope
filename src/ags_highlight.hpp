@@ -40,7 +40,7 @@ namespace ags_highlight
 		Server() = default;
 		Server( const Server & ) = delete;
 		~Server();
-		bool start( const char *managed, const char *path );
+		bool start( const char *path );
 		int fd() const { return poller; }
 		bool dispatch();
 		bool focus( uint64_t seq );

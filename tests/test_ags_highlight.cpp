@@ -47,23 +47,21 @@ static void sockets()
 	assert( mkdtemp( dir ) );
 	std::string path = std::string(dir) + "/socket";
 	const char *name = path.c_str();
-	assert( !Server().start( nullptr, name ) );
-	assert( !Server().start( "0", name ) );
-	assert( !Server().start( "1", nullptr ) );
+	assert( !Server().start( nullptr ) );
 	assert( !chmod( dir, 0755 ) );
-	assert( !Server().start( "1", name ) );
+	assert( !Server().start( name ) );
 	assert( !chmod( dir, 0700 ) );
 	const auto link = std::string(dir) + "/link";
 	assert( !symlink( ".", link.c_str() ) );
-	assert( !Server().start( "1", (link + "/socket").c_str() ) );
+	assert( !Server().start( (link + "/socket").c_str() ) );
 	assert( !unlink( link.c_str() ) );
 	assert( symlink( "missing", name ) == 0 );
-	assert( !Server().start( "1", name ) );
+	assert( !Server().start( name ) );
 	struct stat st;
 	assert( !lstat( name, &st ) && S_ISLNK( st.st_mode ) );
 	assert( !unlink( name ) );
 	assert( !close( open( name, O_CREAT | O_WRONLY, 0600 ) ) );
-	assert( !Server().start( "1", name ) && !unlink( name ) );
+	assert( !Server().start( name ) && !unlink( name ) );
 
 	sockaddr_un address = {};
 	address.sun_family = AF_UNIX;
@@ -74,7 +72,7 @@ static void sockets()
 	close( stale );
 	{
 		Server server;
-		assert( server.start( "1", name ) );
+		assert( server.start( name ) );
 		assert( !lstat( name, &st ) && S_ISSOCK( st.st_mode ) && (st.st_mode & 07777) == 0600 );
 		auto connectClient = [&] {
 			int fd = socket( AF_UNIX, SOCK_STREAM, 0 );
@@ -124,7 +122,7 @@ static void sockets()
 	assert( lstat( name, &st ) != 0 );
 	{
 		Server server;
-		assert( server.start( "1", name ) );
+		assert( server.start( name ) );
 		assert( !unlink( name ) && !symlink( "replacement", name ) );
 	}
 	assert( !lstat( name, &st ) && S_ISLNK( st.st_mode ) );
