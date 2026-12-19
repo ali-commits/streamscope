@@ -8048,6 +8048,41 @@ static void ags_remote_property( xwayland_ctx_t *ctx )
 }
 #endif
 
+// AGS: an output-mode acknowledgement waits until PipeWire holds the new size (at most 1 s),
+// so the host's new capture consumer never meets the old format.
+struct AgsOutputAck
+{
+	uint32_t seq;
+	ags_output::Mode mode;
+	const char *reason;
+	uint64_t ticket;
+	std::chrono::steady_clock::time_point deadline;
+};
+static std::optional<AgsOutputAck> s_agsOutputAck;
+
+static void ags_output_ack_flush( bool force )
+{
+	if ( !s_agsOutputAck )
+		return;
+	const AgsOutputAck &ack = *s_agsOutputAck;
+	bool settled = true;
+#if HAVE_PIPEWIRE
+	settled = ack.ticket == 0 || pipewire_output_settled( ack.ticket );
+#endif
+	const bool late = std::chrono::steady_clock::now() >= ack.deadline;
+	if ( !settled && !late && !force )
+		return;
+	if ( !settled )
+		xwm_log.errorf( "AGS_OUTPUT_MODE seq %u acknowledged before PipeWire took the new size", ack.seq );
+	ags_ready::emit( "output-mode seq=%u width=%u height=%u refresh=%d hdr=%u result=%s%s\n",
+	                 ack.seq, ack.mode.width, ack.mode.height, gamescope::ConvertmHzToHz( ack.mode.refresh_mhz ),
+	                 ack.mode.hdr, ack.reason ? "refused:" : "applied", ack.reason ? ack.reason : "" );
+	ags_ready::emit_remote( "output-mode seq=%u width=%u height=%u refresh=%d hdr=%u result=%s%s\n",
+	                        ack.seq, ack.mode.width, ack.mode.height, gamescope::ConvertmHzToHz( ack.mode.refresh_mhz ),
+	                        ack.mode.hdr, ack.reason ? "refused:" : "applied", ack.reason ? ack.reason : "" );
+	s_agsOutputAck.reset();
+}
+
 static void
 handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 {
@@ -8453,6 +8488,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 	// The last two cardinals are optional. Zero keeps a mode field.
 	if ( ev->atom == ctx->atoms.agsOutputMode )
 	{
+		uint64_t output_ticket = 0;
 		std::vector< uint32_t > values;
 		if ( get_prop( ctx, ctx->root, ctx->atoms.agsOutputMode, values ) )
 		{
@@ -8476,15 +8512,17 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 				wlserver_unlock();
 				xwm_log.infof( "AGS_OUTPUT_MODE output %dx%d refresh %d mHz game %dx%d", g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh, g_nNestedWidth, g_nNestedHeight );
 				hasRepaint = true;
+#if HAVE_PIPEWIRE
+				output_ticket = pipewire_output_changed();
+#endif
 			}
 			if ( values.size() == 7 )
 			{
-				ags_ready::emit( "output-mode seq=%u width=%u height=%u refresh=%d hdr=%u result=%s%s\n",
-				                 values[6], mode.width, mode.height, gamescope::ConvertmHzToHz( mode.refresh_mhz ),
-				                 mode.hdr, reason ? "refused:" : "applied", reason ? reason : "" );
-				ags_ready::emit_remote( "output-mode seq=%u width=%u height=%u refresh=%d hdr=%u result=%s%s\n",
-				                        values[6], mode.width, mode.height, gamescope::ConvertmHzToHz( mode.refresh_mhz ),
-				                        mode.hdr, reason ? "refused:" : "applied", reason ? reason : "" );
+				// An earlier acknowledgement still waiting goes out first, in order.
+				ags_output_ack_flush( true );
+				s_agsOutputAck = AgsOutputAck{ values[6], mode, reason, output_ticket,
+				                               std::chrono::steady_clock::now() + std::chrono::seconds( 1 ) };
+				ags_output_ack_flush( false );
 			}
 		}
 	}
@@ -11594,6 +11632,8 @@ steamcompmgr_main(int argc, char **argv)
 		}
 
 		g_SteamCompMgrWaiter.PollEvents();
+
+		ags_output_ack_flush( false );
 
 		bool vblank = false;
 		if ( std::optional<gamescope::VBlankTime> pendingVBlank = GetVBlankTimer().ProcessVBlank() )

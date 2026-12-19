@@ -88,3 +88,7 @@ uint64_t pipewire_capture_generation();
 void pipewire_destroy_buffer(struct pipewire_buffer *buffer);
 void push_pipewire_buffer(struct pipewire_buffer *buffer);
 void nudge_pipewire(void);
+// AGS: the compositor changed the output size: the PipeWire thread renegotiates at once.
+// The returned ticket is settled once the server holds the new formats (or no stream runs).
+uint64_t pipewire_output_changed(void);
+bool pipewire_output_settled(uint64_t ticket);

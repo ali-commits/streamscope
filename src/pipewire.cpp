@@ -17,6 +17,7 @@
 
 #include "main.hpp"
 #include "pipewire.hpp"
+#include "steamcompmgr.hpp"
 #include "log.hpp"
 
 #include <spa/debug/format.h>
@@ -323,8 +324,33 @@ static void copy_buffer(struct pipewire_state *state, struct pipewire_buffer *bu
 	}
 }
 
+// AGS: output changes the PipeWire thread has taken up. The host's output-mode acknowledgement
+// waits for them, so a consumer started after it never links to the old size (a consumer that
+// cannot take the node's format fails the link, and with it this stream).
+static std::atomic<uint64_t> s_outputRequested{0};
+static std::atomic<uint64_t> s_outputSettled{0};
+// PipeWire thread only: the change a core roundtrip is confirming, and that roundtrip's sequence.
+static uint64_t s_outputSyncTicket = 0;
+static int s_outputSyncSeq = -1;
+
+static void core_handle_done(void *data, uint32_t id, int seq)
+{
+	if (id == PW_ID_CORE && s_outputSyncSeq >= 0 && seq == s_outputSyncSeq) {
+		s_outputSyncSeq = -1;
+		s_outputSettled.store(s_outputSyncTicket);
+		// The compositor may be idle: it sends the waiting acknowledgement now.
+		nudge_steamcompmgr();
+	}
+}
+
+static const struct pw_core_events core_events = {
+	.version = PW_VERSION_CORE_EVENTS,
+	.done = core_handle_done,
+};
+
 static void dispatch_nudge(struct pipewire_state *state, int fd)
 {
+	const uint64_t output_ticket = s_outputRequested.load();
 	while (true) {
 		static char buf[1024];
 		if (read(fd, buf, sizeof(buf)) < 0) {
@@ -351,6 +377,13 @@ static void dispatch_nudge(struct pipewire_state *state, int fd)
 		}
 		// AGS: a static picture must still be exported once at the new size.
 		state->capture_generation.fetch_add(1);
+	}
+	if (output_ticket > s_outputSettled.load() && output_ticket != s_outputSyncTicket) {
+		// The server has the new formats once this roundtrip returns: they reach it before any later link.
+		s_outputSyncTicket = output_ticket;
+		s_outputSyncSeq = pw_core_sync(state->core, PW_ID_CORE, 0);
+		if (s_outputSyncSeq < 0)
+			s_outputSettled.store(output_ticket);
 	}
 
 	struct pipewire_buffer *buffer = in_buffer.exchange(nullptr);
@@ -823,6 +856,12 @@ bool init_pipewire(const char *remote)
 		return false;
 	}
 
+	static struct spa_hook core_hook;
+	s_outputSyncSeq = -1;
+	s_outputSyncTicket = 0;
+	s_outputSettled.store(s_outputRequested.load());
+	pw_core_add_listener(state->core, &core_hook, &core_events, state);
+
 	state->stream = pw_stream_new(state->core, "gamescope",
 		pw_properties_new(
 			PW_KEY_MEDIA_CLASS, "Video/Source",
@@ -933,6 +972,23 @@ bool stop_pipewire(void)
 	state->gamescope_info = {};
 	s_bLost = false;
 	return true;
+}
+
+uint64_t pipewire_output_changed(void)
+{
+	const uint64_t ticket = s_outputRequested.fetch_add(1) + 1;
+	nudge_pipewire();
+	return ticket;
+}
+
+bool pipewire_output_settled(uint64_t ticket)
+{
+	{
+		std::lock_guard lock(s_threadMutex);
+		if (!s_bThreadLive)
+			return true;
+	}
+	return s_outputSettled.load() >= ticket;
 }
 
 bool pipewire_lost(void)
