@@ -7,9 +7,10 @@
 namespace ags_output
 {
 	// A confirmation belongs to exactly one request on a live node.
+	// The settled counter only grows on a node, so a later ticket confirms an earlier one.
 	constexpr bool confirmed(bool live, uint64_t settled, uint64_t requested)
 	{
-		return live && requested != 0 && settled == requested;
+		return live && requested != 0 && settled >= requested;
 	}
 
 	// An expired or superseded request must never release capture onto

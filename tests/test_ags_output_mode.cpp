@@ -9,9 +9,10 @@ int main()
 	using ags_output::confirmed;
 	static_assert(confirmed(true, 5, 5));
 	static_assert(!confirmed(false, 5, 5));
-	static_assert(!confirmed(true, 6, 5));
+	static_assert(confirmed(true, 6, 5));
 	static_assert(!confirmed(true, 4, 5));
 	static_assert(!confirmed(true, 0, 0));
+	static_assert(!confirmed(true, 0, 5)); // a fresh node starts at zero
 	using ags_output::Ack;
 	using ags_output::acknowledgement;
 	static_assert(acknowledgement(false, false, false) == Ack::Wait);
