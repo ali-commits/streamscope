@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "ags_output_mode.hpp"
 #include "main.hpp"
 #include "pipewire.hpp"
 #include "steamcompmgr.hpp"
@@ -350,7 +351,6 @@ static const struct pw_core_events core_events = {
 
 static void dispatch_nudge(struct pipewire_state *state, int fd)
 {
-	const uint64_t output_ticket = s_outputRequested.load();
 	while (true) {
 		static char buf[1024];
 		if (read(fd, buf, sizeof(buf)) < 0) {
@@ -360,6 +360,10 @@ static void dispatch_nudge(struct pipewire_state *state, int fd)
 		}
 	}
 
+	// Drain first. A request arriving during the drain may have its wakeup
+	// consumed here, so its ticket must be included in this roundtrip.
+	const uint64_t output_ticket = s_outputRequested.load();
+	bool formats_updated = true;
 	if (g_nOutputWidth != s_nOutputWidth || g_nOutputHeight != s_nOutputHeight) {
 		s_nOutputWidth = g_nOutputWidth;
 		s_nOutputHeight = g_nOutputHeight;
@@ -373,17 +377,19 @@ static void dispatch_nudge(struct pipewire_state *state, int fd)
 		std::vector<const struct spa_pod *> format_params = build_format_params(&builder);
 		int ret = pw_stream_update_params(state->stream, format_params.data(), format_params.size());
 		if (ret < 0) {
+			formats_updated = false;
 			pwr_log.errorf("pw_stream_update_params failed");
 		}
 		// AGS: a static picture must still be exported once at the new size.
 		state->capture_generation.fetch_add(1);
 	}
-	if (output_ticket > s_outputSettled.load() && output_ticket != s_outputSyncTicket) {
+	if (formats_updated && output_ticket > s_outputSettled.load() && output_ticket != s_outputSyncTicket) {
 		// The server has the new formats once this roundtrip returns: they reach it before any later link.
-		s_outputSyncTicket = output_ticket;
 		s_outputSyncSeq = pw_core_sync(state->core, PW_ID_CORE, 0);
-		if (s_outputSyncSeq < 0)
-			s_outputSettled.store(output_ticket);
+		if (s_outputSyncSeq >= 0)
+			s_outputSyncTicket = output_ticket;
+		else
+			pwr_log.errorf("output mode sync failed");
 	}
 
 	struct pipewire_buffer *buffer = in_buffer.exchange(nullptr);
@@ -858,8 +864,9 @@ bool init_pipewire(const char *remote)
 
 	static struct spa_hook core_hook;
 	s_outputSyncSeq = -1;
-	s_outputSyncTicket = 0;
-	s_outputSettled.store(s_outputRequested.load());
+	// A fresh node cannot confirm a ticket left by the previous node.
+	s_outputSyncTicket = s_outputRequested.load();
+	s_outputSettled.store(0);
 	pw_core_add_listener(state->core, &core_hook, &core_events, state);
 
 	state->stream = pw_stream_new(state->core, "gamescope",
@@ -976,6 +983,11 @@ bool stop_pipewire(void)
 
 uint64_t pipewire_output_changed(void)
 {
+	{
+		std::lock_guard lock(s_threadMutex);
+		if (!s_bThreadLive)
+			return 0; // A local-only output has no capture node to renegotiate.
+	}
 	const uint64_t ticket = s_outputRequested.fetch_add(1) + 1;
 	nudge_pipewire();
 	return ticket;
@@ -983,12 +995,8 @@ uint64_t pipewire_output_changed(void)
 
 bool pipewire_output_settled(uint64_t ticket)
 {
-	{
-		std::lock_guard lock(s_threadMutex);
-		if (!s_bThreadLive)
-			return true;
-	}
-	return s_outputSettled.load() >= ticket;
+	std::lock_guard lock(s_threadMutex);
+	return ags_output::confirmed(s_bThreadLive, s_outputSettled.load(), ticket);
 }
 
 bool pipewire_lost(void)

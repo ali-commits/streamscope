@@ -35,6 +35,15 @@ int main( int argc, char **argv )
 		return 1;
 	}
 	const std::string nudge = body( text.str(), "static void dispatch_nudge(" );
+	// An output change signalled during the drain may be the last write
+	// on an idle desktop. Sample its ticket after consuming the wakeups.
+	const auto drain = nudge.find( "read(fd," );
+	const auto ticket = nudge.find( "s_outputRequested.load()" );
+	if ( drain == std::string::npos || ticket == std::string::npos || ticket <= drain )
+	{
+		fprintf( stderr, "an output ticket can lose its only wakeup\n" );
+		return 1;
+	}
 	if ( nudge.find( "request_buffer(state);" ) == std::string::npos )
 	{
 		fprintf( stderr, "the PipeWire thread no longer hands out the next buffer\n" );

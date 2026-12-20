@@ -6,6 +6,27 @@
 
 namespace ags_output
 {
+	// A confirmation belongs to exactly one request on a live node.
+	// The settled counter only grows on a node, so a later ticket confirms an earlier one.
+	constexpr bool confirmed(bool live, uint64_t settled, uint64_t requested)
+	{
+		return live && requested != 0 && settled >= requested;
+	}
+
+	// An expired or superseded request must never release capture onto
+	// a node that has not confirmed its format yet. An expired one also puts
+	// the output back (Revert), so the host's restore finds the mode it records;
+	// a superseded one leaves the output to the newer request.
+	enum class Ack { Wait, Reply, Refuse, Revert };
+	constexpr Ack acknowledgement(bool settled, bool expired, bool superseded)
+	{
+		if (settled)
+			return Ack::Reply;
+		if (superseded)
+			return Ack::Refuse;
+		return expired ? Ack::Revert : Ack::Wait;
+	}
+
 	struct Mode
 	{
 		uint32_t width, height;
