@@ -8057,8 +8057,32 @@ struct AgsOutputAck
 	const char *reason;
 	uint64_t ticket;
 	std::chrono::steady_clock::time_point deadline;
+	// The output before this request, put back when PipeWire never took the new size.
+	ags_output::Mode previous;
+	int previous_nested_refresh;
 };
 static std::optional<AgsOutputAck> s_agsOutputAck;
+
+// The compositor's output and the game's Xwayland screen move to `mode` together.
+static uint64_t ags_output_set( const ags_output::Mode &mode, int nested_refresh )
+{
+	g_nOutputWidth = mode.width;
+	g_nOutputHeight = mode.height;
+	g_nOutputRefresh = mode.refresh_mhz;
+	g_nNestedRefresh = nested_refresh;
+	g_nNestedWidth = mode.game_width;
+	g_nNestedHeight = mode.game_height;
+	wlserver_lock();
+	wlserver_set_xwayland_server_mode( 0, g_nNestedWidth, g_nNestedHeight, g_nOutputRefresh );
+	wlserver_unlock();
+	xwm_log.infof( "AGS_OUTPUT_MODE output %dx%d refresh %d mHz game %dx%d", g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh, g_nNestedWidth, g_nNestedHeight );
+	hasRepaint = true;
+#if HAVE_PIPEWIRE
+	return pipewire_output_changed();
+#else
+	return 0;
+#endif
+}
 
 static void ags_output_ack_flush( bool force )
 {
@@ -8074,11 +8098,15 @@ static void ags_output_ack_flush( bool force )
 	if ( decision == ags_output::Ack::Wait )
 		return;
 	const char *reason = ack.reason;
-	if ( decision == ags_output::Ack::Refuse )
+	if ( decision == ags_output::Ack::Refuse || decision == ags_output::Ack::Revert )
 	{
 		reason = "pipewire";
 		xwm_log.errorf( "AGS_OUTPUT_MODE seq %u refused before PipeWire took the new size", ack.seq );
 	}
+	// The host keeps recording the old mode after a refusal: the output goes back to it,
+	// so the host's restore and the next capture meet the size the node returns to.
+	if ( decision == ags_output::Ack::Revert )
+		ags_output_set( ack.previous, ack.previous_nested_refresh );
 	ags_ready::emit( "output-mode seq=%u width=%u height=%u refresh=%d hdr=%u result=%s%s\n",
 	                 ack.seq, ack.mode.width, ack.mode.height, gamescope::ConvertmHzToHz( ack.mode.refresh_mhz ),
 	                 ack.mode.hdr, reason ? "refused:" : "applied", reason ? reason : "" );
@@ -8503,30 +8531,18 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 				hdr && strcmp( hdr, "1" ) == 0 ? 2u : 1u,
 			};
 			const auto [mode, reason] = ags_output::parse( values, current );
+			const int previous_nested_refresh = g_nNestedRefresh;
 			if ( !reason && ( values.size() == 5 || mode != current ||
 			                  ( values[2] != 0 && g_nNestedRefresh != mode.refresh_mhz ) ) )
-			{
-				g_nOutputWidth = mode.width;
-				g_nOutputHeight = mode.height;
-				if ( values[2] != 0 )
-					g_nNestedRefresh = g_nOutputRefresh = mode.refresh_mhz;
-				g_nNestedWidth = mode.game_width;
-				g_nNestedHeight = mode.game_height;
-				wlserver_lock();
-				wlserver_set_xwayland_server_mode( 0, g_nNestedWidth, g_nNestedHeight, g_nOutputRefresh );
-				wlserver_unlock();
-				xwm_log.infof( "AGS_OUTPUT_MODE output %dx%d refresh %d mHz game %dx%d", g_nOutputWidth, g_nOutputHeight, g_nOutputRefresh, g_nNestedWidth, g_nNestedHeight );
-				hasRepaint = true;
-#if HAVE_PIPEWIRE
-				output_ticket = pipewire_output_changed();
-#endif
-			}
+				output_ticket = ags_output_set( mode, values[2] != 0 ? mode.refresh_mhz : g_nNestedRefresh );
 			if ( values.size() == 7 )
 			{
-				// An earlier acknowledgement still waiting goes out first, in order.
+				// An earlier acknowledgement still waiting goes out first, in order; superseded,
+				// it leaves the output to this request.
 				ags_output_ack_flush( true );
 				s_agsOutputAck = AgsOutputAck{ values[6], mode, reason, output_ticket,
-				                               std::chrono::steady_clock::now() + std::chrono::seconds( 1 ) };
+				                               std::chrono::steady_clock::now() + std::chrono::seconds( 1 ),
+				                               current, previous_nested_refresh };
 				ags_output_ack_flush( false );
 			}
 		}

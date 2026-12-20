@@ -14,13 +14,17 @@ namespace ags_output
 	}
 
 	// An expired or superseded request must never release capture onto
-	// a node that has not confirmed its format yet.
-	enum class Ack { Wait, Reply, Refuse };
+	// a node that has not confirmed its format yet. An expired one also puts
+	// the output back (Revert), so the host's restore finds the mode it records;
+	// a superseded one leaves the output to the newer request.
+	enum class Ack { Wait, Reply, Refuse, Revert };
 	constexpr Ack acknowledgement(bool settled, bool expired, bool superseded)
 	{
 		if (settled)
 			return Ack::Reply;
-		return expired || superseded ? Ack::Refuse : Ack::Wait;
+		if (superseded)
+			return Ack::Refuse;
+		return expired ? Ack::Revert : Ack::Wait;
 	}
 
 	struct Mode

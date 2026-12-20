@@ -16,8 +16,9 @@ int main()
 	using ags_output::Ack;
 	using ags_output::acknowledgement;
 	static_assert(acknowledgement(false, false, false) == Ack::Wait);
-	static_assert(acknowledgement(false, true, false) == Ack::Refuse);
+	static_assert(acknowledgement(false, true, false) == Ack::Revert);
 	static_assert(acknowledgement(false, false, true) == Ack::Refuse);
+	static_assert(acknowledgement(false, true, true) == Ack::Refuse);
 	static_assert(acknowledgement(true, true, false) == Ack::Reply);
 	using ags_output::Mode;
 	using ags_output::parse;
