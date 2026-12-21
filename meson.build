@@ -6,12 +6,13 @@ project(
   default_options: [
     'cpp_std=c++20',
     'warning_level=2',
-    'force_fallback_for=libliftoff,vkroots',
+    'force_fallback_for=libliftoff,vkroots,libdisplay-info',
   ],
 )
 
 fallbacks = get_option('force_fallback_for')
-if not (fallbacks.contains('libliftoff') and fallbacks.contains('vkroots'))
+# libdisplay-info is bundled statically so a distro soname bump cannot stop Streamscope starting.
+if not (fallbacks.contains('libliftoff') and fallbacks.contains('vkroots') and fallbacks.contains('libdisplay-info'))
   error('!!!"force_fallback_for" is missing entries!!!\n\tPlease do not remove entries from force_fallback_for if you are packaging the project.\n\tWe pull in these projects at specific commits/forks/builds for a reason.\n\tIf you are not packaging, remove this line to continue.')
 endif
 
